@@ -63,8 +63,10 @@ jobs:
           STAGE="dist/codot-${VERSION}"
           mkdir -p "$STAGE" dist/assets
           cp -r src ui desktop codex-plugin scripts docs CHARTER.md README.md LICENSE package.json "$STAGE/"
+          chmod +x "$STAGE/src/cli.mjs" "$STAGE/desktop/codot-tray.py" "$STAGE"/scripts/*.sh
+          cp scripts/install.sh scripts/uninstall.sh dist/assets/
           tar -czf "dist/assets/codot-${VERSION}-universal.tar.gz" -C dist "codot-${VERSION}"
-          (cd dist/assets && sha256sum CoDot* codot-* install.* > SHA256SUMS.txt)
+          (cd dist/assets && sha256sum CoDot* codot-* install.* uninstall.sh > SHA256SUMS.txt)
           ls -la dist/assets
       - name: Publish GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')

@@ -195,9 +195,32 @@ export async function applyUpdate(config, { codotEnabled = true, allowUnverified
       fs.cpSync(srcPath, dstPath, { recursive: true, force: true });
     }
 
+    // Restore executable permissions on POSIX after copying updated scripts/entry points.
+    if (process.platform !== 'win32') {
+      const execTargets = [
+        path.join(APP_ROOT, 'src', 'cli.mjs'),
+        path.join(APP_ROOT, 'desktop', 'codot-tray.py'),
+      ];
+      const scriptsDir = path.join(APP_ROOT, 'scripts');
+      if (fs.existsSync(scriptsDir)) {
+        for (const f of fs.readdirSync(scriptsDir)) {
+          if (f.endsWith('.sh')) execTargets.push(path.join(scriptsDir, f));
+        }
+      }
+      for (const target of execTargets) {
+        if (fs.existsSync(target)) {
+          try {
+            fs.chmodSync(target, 0o755);
+          } catch {
+            // ignore permission errors on read-only mounts
+          }
+        }
+      }
+    }
+
     let trayUpdatePending = false;
     const srcTrayExe = path.join(extractedRoot, 'dist', 'CoDot.exe');
-    if (fs.existsSync(srcTrayExe)) {
+    if (process.platform === 'win32' && fs.existsSync(srcTrayExe)) {
       const dstDistDir = ensureDir(path.join(APP_ROOT, 'dist'));
       const dstTrayExe = path.join(dstDistDir, 'CoDot.exe');
       try {
@@ -237,13 +260,23 @@ export async function applyUpdate(config, { codotEnabled = true, allowUnverified
 }
 
 function extractArchive(archivePath, destDir) {
-  if (archivePath.toLowerCase().endsWith('.zip') && process.platform === 'win32') {
-    execFileSync(
-      'powershell',
-      ['-NoProfile', '-Command', `Expand-Archive -Path '${archivePath.replace(/'/g, "''")}' -DestinationPath '${destDir.replace(/'/g, "''")}' -Force`],
-      { stdio: 'pipe' }
-    );
-    return;
+  const lower = archivePath.toLowerCase();
+  if (lower.endsWith('.zip')) {
+    if (process.platform === 'win32') {
+      execFileSync(
+        'powershell',
+        ['-NoProfile', '-Command', `Expand-Archive -Path '${archivePath.replace(/'/g, "''")}' -DestinationPath '${destDir.replace(/'/g, "''")}' -Force`],
+        { stdio: 'pipe' }
+      );
+      return;
+    }
+    try {
+      execFileSync('unzip', ['-oq', archivePath, '-d', destDir], { stdio: 'pipe' });
+      return;
+    } catch {
+      execFileSync('python3', ['-m', 'zipfile', '-e', archivePath, destDir], { stdio: 'pipe' });
+      return;
+    }
   }
   execFileSync('tar', ['-xf', archivePath, '-C', destDir], { stdio: 'pipe' });
 }

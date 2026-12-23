@@ -50,7 +50,7 @@ export function createCodotServer(config, service) {
 
       // Reject cross-origin requests from arbitrary browser tabs.
       const origin = req.headers.origin;
-      if (origin && !isAllowedOrigin(origin, config.port)) {
+      if (origin && !isAllowedOrigin(origin, config.port, req.socket?.localPort)) {
         return sendJson(res, 403, { error: 'FORBIDDEN_ORIGIN', message: 'Cross-origin request blocked.' });
       }
 
@@ -346,11 +346,14 @@ function isAllowedHost(hostHeader, configPort, localPort) {
   return allowed.has(hostHeader);
 }
 
-function isAllowedOrigin(origin, port) {
-  const allowed = new Set([
-    `http://127.0.0.1:${port}`,
-    `http://localhost:${port}`,
-  ]);
+function isAllowedOrigin(origin, port, localPort) {
+  const ports = new Set([port, localPort].filter((p) => Number.isFinite(Number(p)) && Number(p) > 0));
+  const allowed = new Set();
+  for (const p of ports) {
+    allowed.add(`http://127.0.0.1:${p}`);
+    allowed.add(`http://localhost:${p}`);
+    allowed.add(`http://[::1]:${p}`);
+  }
   return allowed.has(origin);
 }
 

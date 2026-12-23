@@ -38,16 +38,44 @@
 
 ---
 
+## Linux 安装与使用
+
+需要 Node.js >= 22.13（推荐 Node 24 LTS）。支持从源码本地安装或从 Release 一行安装：
+
+```bash
+# 方式 1：从本仓库源码直接安装（推荐本地开发/适配）
+./scripts/install.sh --local
+
+# 可选：同时开启登录自启托盘 / systemd 用户后台服务
+./scripts/install.sh --local --autostart
+./scripts/install.sh --local --systemd
+
+# 方式 2：从 GitHub Release 一行安装
+curl -fsSL https://github.com/25121596/CoDot-Dashboard/releases/latest/download/install.sh | sh
+```
+
+Linux 端适配特性：
+1. 安装到 `~/.local/share/codot`，并在 `~/.local/bin` 生成 `codot` 与 `codot-tray` 启动器；
+2. 写入 XDG 应用菜单入口（`~/.local/share/applications/codot-dashboard.desktop`）与 256px 图标，支持从 KDE/GNOME 应用启动器直接打开；
+3. **原生 Linux 系统托盘**（`desktop/codot-tray.py`，零 pip 依赖）：自动适配 **PySide6/PyQt（KDE Plasma / Wayland StatusNotifierItem）** 或 **GTK3 + AyatanaAppIndicator3 / AppIndicator3（GNOME / XFCE）**，具备单实例锁、实时 ON/OFF 绿灰状态角标、一键切换开关、回环自检、打开 Spool 目录与全部停工；
+4. **独立应用窗口与无头兼容**：有桌面环境时自动检测 Edge / Chrome / Chromium / Brave / Vivaldi 并以 `--app=` 独立窗口打开（回退 `xdg-open`）；SSH/无图形环境自动降级为无头日志提示，不崩溃；
+5. 完整支持 `CODEX_HOME` 环境变量（统一作用于 MCP 配置、`AGENTS.md` 同步与 `~/.codex/sessions` 用量扫描）；
+6. 卸载命令：`~/.local/share/codot/scripts/uninstall.sh`（加 `--remove-data` 可同时清理 `~/.codot`）。
+
+---
+
 ## 常用 CLI
 
 ```bash
-codot              # 启动托盘/仪表盘窗口
+codot              # 启动服务并打开独立仪表盘窗口（无头环境自动输出 URL）
+codot tray         # 启动系统托盘 App（Linux/Windows）并托管后台服务
+codot serve        # 仅启动无头后台守护进程（127.0.0.1:4782）
 codot mcp-install  # 自动安全写入 [mcp_servers.codot]
 codot usage        # 查看本机真实 Codex Tokens 与 5h/7d 配额
 codot heartbeat --agent worker-2 --scope other --activity "处理其他项目"
 codot charter      # 查看当前受管宪章版本与 SHA-256
 codot update check # 检查 GitHub Release 更新
-codot doctor       # 环境与服务体检
+codot doctor       # 环境、浏览器、托盘、systemd 与服务体检
 ```
 
 ---

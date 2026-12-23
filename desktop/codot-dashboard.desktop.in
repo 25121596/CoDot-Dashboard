@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=CoDot Dashboard
+GenericName=Multi-Agent Relay & Monitor
+Comment=Lightweight local multi-agent relay & visual dashboard for Codex and Dots
+Exec=@EXEC@
+Icon=@ICON@
+Terminal=false
+Categories=Development;Utility;
+Keywords=codot;codex;mcp;dashboard;agent;
+StartupNotify=true
+StartupWMClass=codot-dashboard

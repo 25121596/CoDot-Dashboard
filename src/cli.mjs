@@ -1,11 +1,20 @@
 #!/usr/bin/env node
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { createCodotServer } from './adapters/server.mjs';
 import { runMcpStdio } from './adapters/mcp.mjs';
+import { APP_ROOT } from './core/charter.mjs';
+import { defaultCodexSessionsDir } from './core/codexUsage.mjs';
 import { getCodexMcpStatus, installCodexMcp } from './core/mcpSetup.mjs';
 import { loadOrCreateConfig } from './core/config.mjs';
+import {
+  buildBrowserLaunchSpec,
+  detectLinuxTrayBackend,
+  findExecutableInPath,
+  hasGraphicalDisplay,
+  resolveCodexHome,
+} from './core/platform.mjs';
 import { CodotService } from './core/service.mjs';
 import { SpoolWatcher } from './core/spool.mjs';
 import { CodotStore } from './core/store.mjs';
@@ -31,6 +40,8 @@ async function main() {
     case 'ui':
     case 'start':
       return startServer({ openBrowser: true });
+    case 'tray':
+      return launchTray();
     case 'serve':
       return startServer({ openBrowser: false });
     case 'mcp':
@@ -123,26 +134,86 @@ async function startServer({ openBrowser }) {
 }
 
 function openAppWindow(url) {
+  const spec = buildBrowserLaunchSpec(url);
+  if (!spec) {
+    if (process.platform === 'linux' && !hasGraphicalDisplay()) {
+      console.log(`[codot] Headless Linux session detected. Open in browser: ${url}`);
+    } else {
+      console.log(`[codot] No browser opener found. Open manually: ${url}`);
+    }
+    return false;
+  }
+  const child = spawn(spec.command, spec.args, { detached: true, stdio: 'ignore' });
+  child.on('error', (err) => {
+    console.error(`[codot] Failed to open browser (${spec.command}): ${err?.message || err}`);
+    console.log(`[codot] Open manually: ${url}`);
+  });
+  child.unref();
+  return true;
+}
+
+async function launchTray() {
   if (process.platform === 'win32') {
-    const candidates = [
-      path.join(process.env['ProgramFiles(x86)'] || '', 'Microsoft/Edge/Application/msedge.exe'),
-      path.join(process.env.ProgramFiles || '', 'Microsoft/Edge/Application/msedge.exe'),
-      path.join(process.env.ProgramFiles || '', 'Google/Chrome/Application/chrome.exe'),
-      path.join(process.env.LOCALAPPDATA || '', 'Google/Chrome/Application/chrome.exe'),
-    ];
-    const browser = candidates.find((p) => p && fs.existsSync(p));
-    if (browser) {
-      spawn(browser, [`--app=${url}`, '--window-size=1280,820'], { detached: true, stdio: 'ignore' }).unref();
+    const exe = path.join(APP_ROOT, 'dist', 'CoDot.exe');
+    if (fs.existsSync(exe)) {
+      const child = spawn(exe, [], {
+        detached: true,
+        stdio: 'ignore',
+        env: {
+          ...process.env,
+          CODOT_HOME: APP_ROOT,
+          CODOT_DATA_DIR: config.dataDir,
+          CODOT_PORT: String(config.port),
+        },
+      });
+      child.on('error', () => {});
+      child.unref();
       return;
     }
-    spawn('cmd', ['/c', 'start', '', url], { detached: true, stdio: 'ignore' }).unref();
-    return;
+    return startServer({ openBrowser: true });
   }
-  if (process.platform === 'darwin') {
-    spawn('open', [url], { detached: true, stdio: 'ignore' }).unref();
-    return;
+
+  if (process.platform === 'linux') {
+    const trayScript = path.join(APP_ROOT, 'desktop', 'codot-tray.py');
+    const py = findExecutableInPath('python3');
+    const trayEnv = {
+      ...process.env,
+      CODOT_HOME: APP_ROOT,
+      CODOT_DATA_DIR: config.dataDir,
+      CODOT_PORT: String(config.port),
+    };
+    if (py && fs.existsSync(trayScript) && hasGraphicalDisplay()) {
+      const backend = detectLinuxTrayBackend(py);
+      if (backend.available) {
+        const trayArgs = [trayScript];
+        if (flags['no-open']) trayArgs.push('--no-open');
+        const child = spawn(py, trayArgs, {
+          detached: !flags.foreground,
+          stdio: flags.foreground ? 'inherit' : 'ignore',
+          env: trayEnv,
+        });
+        if (flags.foreground) {
+          await new Promise((resolve, reject) => {
+            child.on('error', reject);
+            child.on('exit', (code) => resolve(code));
+          });
+          return;
+        }
+        child.on('error', (err) => {
+          console.error(`[codot] Tray failed to launch: ${err?.message || err}`);
+        });
+        child.unref();
+        console.log(`[codot] Linux tray started (${backend.backend}).`);
+        return;
+      }
+      console.log('[codot] No Python tray toolkit (PySide6/PyQt or GTK3+AppIndicator) detected; falling back to "codot ui".');
+    } else if (!hasGraphicalDisplay()) {
+      console.log('[codot] No graphical display ($DISPLAY/$WAYLAND_DISPLAY) detected; starting headless daemon instead.');
+      return startServer({ openBrowser: false });
+    }
   }
-  spawn('xdg-open', [url], { detached: true, stdio: 'ignore' }).unref();
+
+  return startServer({ openBrowser: true });
 }
 
 async function apiCall(method, pathname, body) {
@@ -338,9 +409,33 @@ function cliMcpInstall() {
 }
 
 async function runDoctor() {
+  console.log(`Platform:   ${process.platform} (${process.arch})`);
   console.log(`Node.js:    ${process.version}`);
+  console.log(`App root:   ${APP_ROOT}`);
   console.log(`Data dir:   ${config.dataDir}`);
   console.log(`Spool dir:  ${config.spoolDir}`);
+  console.log(`Codex home: ${resolveCodexHome()}`);
+  const mcpStatus = getCodexMcpStatus(config);
+  console.log(`Codex MCP:  ${mcpStatus.configured ? 'CONFIGURED' : 'NOT CONFIGURED'} (${mcpStatus.config_path})`);
+  const sessionsDir = defaultCodexSessionsDir();
+  console.log(`Sessions:   ${fs.existsSync(sessionsDir) ? 'FOUND' : 'MISSING'} (${sessionsDir})`);
+  if (process.platform === 'linux') {
+    const sessionType = process.env.XDG_SESSION_TYPE || (process.env.WAYLAND_DISPLAY ? 'wayland' : (process.env.DISPLAY ? 'x11' : 'headless'));
+    const desktop = process.env.XDG_CURRENT_DESKTOP || 'unknown';
+    console.log(`Display:    ${hasGraphicalDisplay() ? `${sessionType} (${desktop})` : 'HEADLESS (no DISPLAY/WAYLAND_DISPLAY)'}`);
+    const browserSpec = buildBrowserLaunchSpec(config.baseUrl);
+    console.log(`Browser:    ${browserSpec ? `${browserSpec.command} (${browserSpec.mode})` : 'NONE'}`);
+    const tray = detectLinuxTrayBackend();
+    console.log(`Linux Tray: ${tray.available ? `AVAILABLE (${tray.backend})` : 'UNAVAILABLE (install PySide6 or libayatana-appindicator + python-gobject)'}`);
+    if (findExecutableInPath('systemctl')) {
+      try {
+        const active = execFileSync('systemctl', ['--user', 'is-active', 'codot.service'], { stdio: ['ignore', 'pipe', 'ignore'], timeout: 2000 }).toString('utf8').trim();
+        console.log(`Systemd:    codot.service (${active})`);
+      } catch {
+        console.log('Systemd:    codot.service (not installed / inactive)');
+      }
+    }
+  }
   try {
     const health = await fetch(`${config.baseUrl}/api/health`);
     if (health.ok) {
@@ -350,7 +445,7 @@ async function runDoctor() {
       console.log(`Daemon:     HTTP ${health.status}`);
     }
   } catch {
-    console.log(`Daemon:     OFFLINE (run "codot ui" or "codot serve" to start)`);
+    console.log(`Daemon:     OFFLINE (run "codot ui", "codot tray", or "codot serve" to start)`);
   }
   console.log(`Spool R/W:  ${fs.existsSync(path.join(config.spoolDir, 'outbox')) ? 'OK' : 'MISSING'}`);
 }
@@ -382,6 +477,7 @@ function printHelp() {
 
 Usage:
   codot [ui|start]           Start relay & open graphical dashboard window
+  codot tray [--no-open]     Launch system tray app (Linux/Windows) & manage daemon
   codot serve                Start headless relay daemon (127.0.0.1:${config.port})
   codot mcp                  Run stdio MCP server (connects to local daemon)
   codot standby --agent ID   Stream actionable NDJSON continuously; --after SEQ resumes
