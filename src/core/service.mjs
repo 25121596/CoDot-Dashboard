@@ -1,0 +1,975 @@
+import { Pool } from './scheduler.mjs';
+import crypto from 'node:crypto';
+import EventEmitter from 'node:events';
+import fs from 'node:fs';
+import path from 'node:path';
+import { MAX_MESSAGE_BYTES, ensureDir, sanitizeAgentId, saveConfigPatch } from './config.mjs';
+import {
+  detectPersonalCharterConflict,
+  ensureCharterBootstrapped,
+  injectAgentsMdPointer,
+  injectCharter,
+  readCharterStatus,
+  readCharterText,
+  syncSpoolCharter,
+} from './charter.mjs';
+import { getUpdateRepo } from './updater.mjs';
+import { CodexUsageScanner } from './codexUsage.mjs';
+import { getCodexMcpStatus, installCodexMcp } from './mcpSetup.mjs';
+import { MESSAGE_TYPES } from './store.mjs';
+
+export class CodotError extends Error {
+  constructor(code, message, status = 400) {
+    super(message);
+    this.code = code;
+    this.status = status;
+  }
+}
+
+export class CodotService extends EventEmitter {
+  constructor(config, store, options = {}) {
+    super();
+    this.config = config;
+    this.store = store;
+    this.store.reconcileSeats();
+    this.pool = new Pool(store);
+    this.waiters = new Map();
+    this.setMaxListeners(64);
+    this.charterBootstrap = ensureCharterBootstrapped(config, store.isCodotEnabled());
+    this.codexUsage = new CodexUsageScanner(config, options.codexUsageOptions || {});
+    this.ensureCodotBaseline();
+    this._rebalanceTimer = null;
+    this._usageTimer = null;
+    this._lastUsageSignature = '';
+  }
+
+  startBackgroundLoop({ rebalanceIntervalMs = 5000, usageIntervalMs = 15000 } = {}) {
+    this.stopBackgroundLoop();
+
+    // Zero-token in-process auto-rebalance loop for 1-3 reviewer pool.
+    this._rebalanceTimer = setInterval(() => {
+      try {
+        if (!this.store.isCodotEnabled()) return;
+        this.checkReceipts();
+        this.dispatchPool();
+        const loads = this.store.getReviewerLoadMap();
+        if (loads.size === 0) return;
+        const res = this.routeReviews();
+        if (res.moves.length > 0) {
+          this.emit('event', {
+            kind: 'reviewers',
+            ...res,
+            source: 'auto-loop',
+            timestamp: new Date().toISOString(),
+          });
+        }
+      } catch {
+        // Keep daemon loop resilient.
+      }
+    }, Math.max(200, Number(rebalanceIntervalMs) || 5000));
+    this._rebalanceTimer.unref?.();
+
+    // Zero-token incremental Codex session usage & quota watcher.
+    const pollUsage = () => {
+      try {
+        const usage = this.getCodexUsage({ force: true });
+        const sig = [
+          usage.all_time?.total_tokens || 0,
+          usage.today?.total_tokens || 0,
+          usage.rate_limits?.primary?.used_percent ?? '',
+          usage.rate_limits?.secondary?.used_percent ?? '',
+          usage.codot_on_delta_tokens ?? '',
+        ].join('|');
+        if (sig !== this._lastUsageSignature) {
+          this._lastUsageSignature = sig;
+          this.emit('event', {
+            kind: 'usage',
+            codex_usage: usage,
+            timestamp: new Date().toISOString(),
+          });
+        }
+      } catch {
+        // Keep daemon loop resilient.
+      }
+    };
+    this._usageTimer = setInterval(pollUsage, Math.max(200, Number(usageIntervalMs) || 15000));
+    this._usageTimer.unref?.();
+  }
+
+  stopBackgroundLoop() {
+    if (this._rebalanceTimer) {
+      clearInterval(this._rebalanceTimer);
+      this._rebalanceTimer = null;
+    }
+    if (this._usageTimer) {
+      clearInterval(this._usageTimer);
+      this._usageTimer = null;
+    }
+  }
+
+  ensureCodotBaseline() {
+    if (!this.store.isCodotEnabled()) return;
+    if (this.store.getMeta('codot_on_baseline_tokens') === null) {
+      const summary = this.codexUsage.getSummary({ force: false });
+      this.store.setMeta('codot_on_baseline_tokens', String(summary.all_time?.total_tokens || 0));
+      this.store.setMeta('codot_on_since', new Date().toISOString());
+    }
+  }
+
+  getCodexUsage({ force = false } = {}) {
+    const summary = this.codexUsage.getSummary({ force });
+    const enabled = this.store.isCodotEnabled();
+    const baselineRaw = this.store.getMeta('codot_on_baseline_tokens');
+    const baseline = baselineRaw !== null ? Number(baselineRaw) : null;
+    const sessionDelta = enabled && baseline !== null
+      ? Math.max(0, Number(summary.all_time?.total_tokens || 0) - baseline)
+      : null;
+    return {
+      ...summary,
+      codot_on_since: enabled ? this.store.getMeta('codot_on_since') : null,
+      codot_on_delta_tokens: sessionDelta,
+    };
+  }
+
+  getState() {
+    const charter = readCharterStatus(this.config);
+    return {
+      ...this.store.getSnapshot(),
+      pool:this.pool.snapshot(),
+      waiting_seats: [...this.waiters.keys()],
+      charter,
+      agents_md_status: detectPersonalCharterConflict(charter.agents_md_path),
+      github_repo: getUpdateRepo(this.config),
+      codex_usage: this.getCodexUsage({ force: false }),
+      mcp_status: getCodexMcpStatus(this.config),
+    };
+  }
+
+  autoConfigureCodexMcp(options = {}) {
+    return installCodexMcp(this.config, options);
+  }
+
+  setMaxReviewers(count, source = 'ui') {
+    const value = this.store.setMaxReviewers(count);
+    const rebalance = this.rebalanceReviewers(source);
+    return { max_reviewers: value, rebalance };
+  }
+
+  notify(task, type, recipients, payload, key) {
+    const to = [...new Set(recipients.filter(Boolean))];
+    if (!to.length) return;
+    const result = this.store.insertMessage({
+      message_id: 'dispatch-' + crypto.createHash('sha256').update(JSON.stringify(
+        [task.project_id,task.task_id,task.revision,type,key])).digest('hex'),
+      task_id:task.task_id, project_id:task.project_id, revision:task.revision,
+      workspace_root:task.workspace_root, type, from:'codot', to, payload
+    }, 'dispatcher');
+    if (result.duplicate) return;
+    this.deliverToSpool(result.message);
+    this.emit('event', {kind:'message', seq:result.message.seq, message:result.message,
+      task, timestamp:result.message.timestamp, conflicts:[]});
+  }
+
+  // A connected client parks here between jobs. Reading an instruction never ACKs it.
+  async standby(seat, after, timeoutMs = 45000, signal) {
+    if (!this.store.listAgents().some(a => a.id === seat)) throw new CodotError('UNKNOWN_SEAT','Unknown seat');
+    const commander = seat === 'commander';
+    const types = commander ? ['RESULT','REVIEW','BLOCKED','ACK_TIMEOUT','CANCEL'] :
+      ['ASSIGN','REVIEW_REQUEST','REVIEW_RELEASE','CANCEL','TASK_CLOSED','WAKE'];
+    let cursor = Math.max(0,Number(after) || 0);
+    const end = Date.now() + Math.min(120000,Math.max(500,Number(timeoutMs)||45000));
+    this.waiters.set(seat,(this.waiters.get(seat)||0)+1);
+    try {
+      while (!signal?.aborted && Date.now() < end) {
+        const r = await this.waitForEvent({recipient:seat,afterSeq:cursor,types,timeoutMs:end-Date.now(),signal});
+        if (!r.matched) return {matched:false,timeout:true,next_seq:r.latest_seq};
+        const {message:m,task:t} = r;
+        cursor = m.seq;
+        if (!t || t.revision !== m.revision) continue;
+        if (!['CANCEL','TASK_CLOSED'].includes(m.type)) {
+          if (!this.store.isCodotEnabled()) {
+            const stop = this.store.firstEvent(cursor, null, new Set(['CANCEL']),seat);
+            if (stop) return {matched:true,next_seq:stop.seq,task_id:stop.task_id,revision:stop.revision,type:'CANCEL',seat,status:'CANCELLED'};
+            return {paused:true,next_seq:cursor-1};
+          }
+          if (['DONE','CANCELLED'].includes(t.status)) continue;
+          if (m.type==='REVIEW_REQUEST' && (t.status!=='PENDING_REVIEW'||t.reviewer_id!==seat||!this.store.isReviewHead(t))) continue;
+          if (m.type==='REVIEW_RELEASE' && t.reviewer_id===seat) continue;
+          if (['ASSIGN','WAKE','ACK_TIMEOUT'].includes(m.type)) {
+            if (!['ASSIGNED','RUNNING'].includes(t.status)) continue;
+            const worker = m.payload.seat || seat;
+            if (this.store.db.prepare("SELECT 1 FROM messages WHERE task_id=? AND revision=? AND sender=? AND type IN ('ACK','PROGRESS','RESULT','BLOCKED')").get(m.task_id,m.revision,worker)) continue;
+          }
+        }
+        return {matched:true,next_seq:cursor,task_id:m.task_id,revision:m.revision,type:m.type,
+          from:m.from,seat:m.payload.seat || seat,status:t.status,reviewer:t.reviewer_id,
+          summary:String(m.payload.summary||m.payload.title||m.payload.notes||m.payload.reason||m.payload.evidence||'').slice(0,220)};
+      }
+      return {matched:false,timeout:true,next_seq:cursor};
+    } finally {
+      const n=this.waiters.get(seat)-1;
+      if (n) this.waiters.set(seat,n); else this.waiters.delete(seat);
+    }
+  }
+
+  checkReceipts(now = Date.now()) {
+    if (!this.store.isCodotEnabled()) return;
+    const rows = this.store.db.prepare(`SELECT m.task_id,m.seq,m.timestamp,j.value AS seat
+      FROM tasks t JOIN messages m ON m.task_id=t.task_id AND m.revision=t.revision
+      JOIN json_each(m.recipients_json) j
+      WHERE t.status IN ('ASSIGNED','RUNNING') AND m.type='ASSIGN'
+      AND NOT EXISTS (SELECT 1 FROM messages x WHERE x.task_id=m.task_id
+        AND x.revision=m.revision AND x.sender=j.value AND x.type IN ('ACK','PROGRESS','RESULT','BLOCKED'))`).all();
+    for (const r of rows) {
+      const age = now - Date.parse(r.timestamp);
+      if (!Number.isFinite(age) || age < 90000) continue;
+      const task = this.store.getTask(r.task_id);
+      const payload = {seat:r.seat, assignment_seq:r.seq, summary:'未确认接单，请核对当前修订，已执行勿重复。'};
+      this.notify(task,'WAKE',[r.seat,'relay'],payload,r.seat);
+      if (age >= 180000) this.notify(task,'ACK_TIMEOUT',['commander'],payload,r.seat);
+    }
+  }
+
+  routeReviews() {
+    if (!this.store.isCodotEnabled()) return {moves:[],queued_reviews:0};
+    const result = this.store.rebalanceReviews();
+    for (const move of result.moves) {
+      const task = this.store.getTask(move.task_id);
+      if(move.from==='waiting') continue;
+      this.notify(task,'REVIEW_RELEASE',[move.from],{...move,summary:'首验已改派，请停止旧验收。'},this.store.getLatestSeq());
+    }
+    const pending = this.store.db.prepare(`SELECT task_id FROM tasks WHERE status='PENDING_REVIEW'`).all();
+    for (const {task_id} of pending) this.requestReview(this.store.getTask(task_id));
+    return result;
+  }
+
+  requestReview(task) {
+    if (!this.store.isCodotEnabled() || !task.reviewer_id || task.reviewer_id==='waiting') return;
+    if (!this.store.isReviewHead(task)) return;
+    if (task.assignees.includes(task.reviewer_id) || task.author_id === task.reviewer_id) return;
+    const row = this.store.db.prepare(`SELECT seq,type,recipients_json FROM messages WHERE task_id=? AND revision=?
+      AND type IN ('REVIEW_REQUEST','REVIEW_RELEASE','RESULT') ORDER BY seq DESC LIMIT 1`).get(task.task_id,task.revision);
+    if (row?.type === 'REVIEW_REQUEST' && JSON.parse(row.recipients_json).includes(task.reviewer_id)) return;
+    this.notify(task,'REVIEW_REQUEST',[task.reviewer_id],{
+      reviewer_id:task.reviewer_id, artifacts:task.artifacts, evidence:task.evidence,
+      acceptance:task.acceptance, summary:'请核对当前首验归属，独立验收后提交 REVIEW。'
+    },row?.seq || 0);
+  }
+
+  rebalanceReviewers(source = 'ui') {
+    const res = this.routeReviews();
+    this.emit('event', {
+      kind: 'reviewers',
+      ...res,
+      source,
+      timestamp: new Date().toISOString(),
+    });
+    return res;
+  }
+
+  getCharter() {
+    return {
+      ...readCharterStatus(this.config),
+      text: readCharterText(this.config),
+    };
+  }
+
+  reinjectCharter(reason = 'manual') {
+    const res = injectCharter(this.config, {
+      reason,
+      codotEnabled: this.store.isCodotEnabled(),
+    });
+    this.emit('event', { kind: 'charter', charter: res.status, timestamp: new Date().toISOString() });
+    return res;
+  }
+
+  syncCharterToAgentsMd(targetPath) {
+    const res = injectAgentsMdPointer(this.config, targetPath ? { targetPath } : {});
+    this.emit('event', { kind: 'charter', charter: readCharterStatus(this.config), timestamp: new Date().toISOString() });
+    return res;
+  }
+
+  setCodotEnabled(enabled, source = 'ui') {
+    const flag = Boolean(enabled);
+    const updated_at = this.store.setCodotEnabled(flag);
+    syncSpoolCharter(this.config, flag);
+    if (flag) {
+      const summary = this.codexUsage.getSummary({ force: true });
+      this.store.setMeta('codot_on_baseline_tokens', String(summary.all_time?.total_tokens || 0));
+      this.store.setMeta('codot_on_since', updated_at);
+    } else {
+      this.store.setMeta('codot_on_since', '');
+    }
+    const event = {
+      kind: 'mode',
+      codot_enabled: flag,
+      source,
+      timestamp: updated_at,
+    };
+    this.emit('event', event);
+    if(flag) {this.routeReviews();this.dispatchPool();}
+    return { codot_enabled: flag, updated_at };
+  }
+
+  setWorkspace({ project_id, workspace_root }) {
+    const patch = {};
+    if (project_id !== undefined && String(project_id).trim()) {
+      patch.project_id = String(project_id).trim().slice(0, 64);
+    }
+    if (workspace_root !== undefined && String(workspace_root).trim()) {
+      patch.workspace_root = path.resolve(String(workspace_root).trim());
+    }
+    const ws = this.store.setWorkspace(patch);
+    saveConfigPatch(this.config, {
+      projectId: ws.project_id,
+      workspaceRoot: ws.workspace_root,
+    });
+    this.emit('event', { kind: 'workspace', ...ws, timestamp: new Date().toISOString() });
+    return ws;
+  }
+
+  reportAgentActivity(input = {}, source = 'api') {
+    const agentId = String(input.agent_id || input.from || '').trim();
+    if (!agentId) {
+      throw new CodotError('INVALID_AGENT', 'agent_id is required.');
+    }
+    const rawScope = String(input.scope || input.activity_scope || 'IDLE').trim().toUpperCase();
+    const validScopes = ['IDLE', 'CODOT', 'OTHER', 'BLOCKED'];
+    if (!validScopes.includes(rawScope)) {
+      throw new CodotError('INVALID_SCOPE', `scope must be one of: ${validScopes.join(', ')}`);
+    }
+    const statusMap = {
+      IDLE: 'IDLE',
+      CODOT: 'RUNNING',
+      OTHER: 'BUSY_OTHER',
+      BLOCKED: 'BLOCKED',
+    };
+    const status = String(input.status || statusMap[rawScope]).trim().toUpperCase();
+    const activity = String(input.activity || input.activity_label || '').trim().slice(0, 120);
+    const project = input.project || input.activity_project ? String(input.project || input.activity_project).trim().slice(0, 64) : null;
+    const taskId = rawScope === 'CODOT' && input.task_id ? String(input.task_id).trim() : null;
+
+    const updated = this.store.updateAgent(agentId, {
+      status,
+      activity_scope: rawScope,
+      activity_label: activity,
+      activity_project: project,
+      current_task_id: taskId,
+    });
+    if (!updated) {
+      throw new CodotError('AGENT_NOT_FOUND', `Agent "${agentId}" not found in roster.`, 404);
+    }
+    this.emit('event', {
+      kind: 'agent',
+      agent: updated,
+      source,
+      timestamp: updated.last_seen,
+    });
+    // If an agent just freed up (IDLE) or went busy with OTHER work / BLOCKED, rebalance pending reviews automatically.
+    if (['IDLE', 'OTHER', 'BLOCKED'].includes(rawScope)) {
+      this.routeReviews();
+    }
+    this.dispatchPool();
+    return { agent: updated };
+  }
+
+  sendMessage(rawEnvelope, source = 'api') {
+    if (rawEnvelope && String(rawEnvelope.type || '').trim().toUpperCase() === 'HEARTBEAT') {
+      const p = rawEnvelope.payload || {};
+      return this.reportAgentActivity(
+        {
+          agent_id: rawEnvelope.from,
+          scope: p.scope || p.activity_scope || 'OTHER',
+          status: p.status,
+          activity: p.activity || p.activity_label || '',
+          project: p.project || rawEnvelope.project_id || null,
+          task_id: rawEnvelope.task_id || null,
+        },
+        source
+      );
+    }
+    if (rawEnvelope?.type === 'ASSIGN' && (!rawEnvelope.to || (Array.isArray(rawEnvelope.to) && !rawEnvelope.to.length)))
+      rawEnvelope = {...rawEnvelope,to:['auto']};
+    const envelope = this.normalizeAndValidateEnvelope(rawEnvelope);
+
+    if (envelope.type === 'ASSIGN' && source === 'ui') {
+      throw new CodotError(
+        'UI_DISPATCH_DISABLED',
+        'Task dispatch is managed in Codex (MCP/CLI), not from the dashboard UI.',
+        403
+      );
+    }
+
+    // Spool outbox is unauthenticated (same OS user): disallow forging commander dispatch/final approval.
+    if (source === 'spool' && envelope.from === 'commander' && ['ASSIGN', 'REVIEW'].includes(envelope.type)) {
+      throw new CodotError(
+        'SPOOL_COMMANDER_FORBIDDEN',
+        'Commander ASSIGN/REVIEW cannot be submitted via unauthenticated spool outbox; use MCP or authenticated CLI/API.',
+        403
+      );
+    }
+
+    if (envelope.type === 'ASSIGN' && !this.store.isCodotEnabled()) {
+      throw new CodotError(
+        'CODOT_DISABLED',
+        'CoDot mode is currently OFF. Turn ON the CoDot switch before dispatching new tasks.',
+        409
+      );
+    }
+
+    if (envelope.type === 'REVIEW' && envelope.from !== 'commander') {
+      const existing = this.store.getTask(envelope.task_id);
+      if (existing && existing.author_id && existing.author_id === envelope.from) {
+        throw new CodotError(
+          'SELF_REVIEW_NOT_ALLOWED',
+          `Agent "${envelope.from}" authored ${envelope.task_id} and cannot perform its own first-round review.`,
+          400
+        );
+      }
+    }
+
+    const current = this.store.getTask(envelope.task_id);
+    if (envelope.type==='ASSIGN' && envelope.to.includes('commander'))
+      throw new CodotError('INVALID_RECIPIENT','Commander cannot execute.');
+    if (current && envelope.type === 'REVIEW' && envelope.from !== 'commander' &&
+        (current.status !== 'PENDING_REVIEW' || current.reviewer_id !== envelope.from || !this.store.isReviewHead(current))) {
+      throw new CodotError('REVIEW_NOT_ASSIGNED', 'Only the current reviewer may submit a pending review.', 409);
+    }
+    if (current && envelope.type==='REVIEW' && envelope.from==='commander' &&
+        envelope.payload.verdict==='PASS' && !['PENDING_FINAL','BLOCKED','DONE'].includes(current.status))
+      throw new CodotError('REVIEW_REQUIRED','Independent review required before approval.',409);
+    if (current && (envelope.revision < current.revision ||
+        (envelope.type !== 'ASSIGN' && envelope.revision !== current.revision))) {
+      throw new CodotError('STALE_REVISION','Check current task revision.',409);
+    }
+    if (envelope.type==='ASSIGN' && envelope.from!=='commander') throw new CodotError('NOT_COMMANDER','Only commander can enqueue.');
+    if (envelope.type === 'ASSIGN' && !(envelope.to.length===1 && envelope.to[0]==='relay')) {
+
+      if (current && current.revision===envelope.revision) {
+        const message=this.store.listMessages({taskId:current.task_id,type:'ASSIGN',limit:1})[0];
+        return {duplicate:true,reason:message?.message_id===envelope.message_id?'DUPLICATE_MESSAGE_ID':'DUPLICATE_REVISION',task:current,message:message?.revision===current.revision?message:null};
+      }
+      return this.dispatchPool(envelope);
+    }
+    if(current?.status==='QUEUED' && envelope.type!=='CANCEL')
+      throw new CodotError('NOT_ASSIGNED','Task has no active assignment.',409);
+    if (current && ['ACK','RESULT'].includes(envelope.type) && current.assignees.length &&
+        !current.assignees.includes(envelope.from) && current.status!=='CANCELLED')
+      throw new CodotError('NOT_ASSIGNED','Not your assignment.',409);
+    const result = this.store.atomic(() => this.store.insertMessage(envelope, source));
+    if (result.duplicate) {
+      return {
+        duplicate: true,
+        reason: result.reason,
+        message: result.message,
+        task: this.store.getTask(result.message.task_id),
+      };
+    }
+
+    // Write verbatim inbox copies for target recipients (supports folder-only agents).
+    this.deliverToSpool(result.message);
+
+    const { conflicts } = this.store.computePathConflicts();
+    const taskConflicts = conflicts.filter(
+      (c) => c.task_a === result.message.task_id || c.task_b === result.message.task_id
+    );
+
+    const event = {
+      kind: 'message',
+      seq: result.message.seq,
+      message: result.message,
+      task: result.task,
+      conflicts: taskConflicts,
+      timestamp: result.message.timestamp,
+    };
+    this.emit('event', event);
+    if (envelope.type === 'REVIEW' && envelope.from === 'commander' && result.task.status === 'DONE') {
+      this.notify(result.task,'TASK_CLOSED',[...result.task.assignees,result.task.reviewer_id,'relay'],
+        {summary:'终审通过，本单结束。'},result.message.seq);
+    }
+    if (['RESULT','CANCEL','REVIEW','BLOCKED'].includes(envelope.type)) {
+      this.routeReviews();
+      this.dispatchPool();
+    }
+
+    return {
+      duplicate: false,
+      message: result.message,
+      task: result.task,
+      conflicts: taskConflicts,
+    };
+  }
+
+  dispatchPool(envelope=null) {
+    if (!this.store.isCodotEnabled()) return;
+    if (!envelope && !this.store.db.prepare("SELECT 1 FROM tasks WHERE status='QUEUED' LIMIT 1").get()) return;
+    const assigned=this.pool.atomic(()=>{
+      if(envelope) this.pool.queue(envelope);
+      return this.pool.dispatch();
+    });
+    for (const result of assigned) {
+      this.deliverToSpool(result.message);
+      this.emit('event',{kind:'message',seq:result.message.seq,...result,conflicts:[],timestamp:result.message.timestamp});
+    }
+    if (!envelope) return;
+    const issued=assigned.find(r=>r.task.task_id===envelope.task_id);
+    if(!issued) this.emit('event',{kind:'agent',timestamp:new Date().toISOString()});
+    const task=this.store.getTask(envelope.task_id);
+    return {duplicate:false,task,message:issued?.message??null,
+      queue:this.pool.snapshot().queue.find(j=>j.task_id===task.task_id),
+      conflicts:this.store.computePathConflicts().conflicts.filter(c=>[c.task_a,c.task_b].includes(task.task_id))};
+  }
+
+  createTask(input = {}, source = 'api') {
+    if (source === 'ui') {
+      throw new CodotError(
+        'UI_DISPATCH_DISABLED',
+        'Task dispatch is managed in Codex (MCP/CLI), not from the dashboard UI.',
+        403
+      );
+    }
+    const ws = this.store.getWorkspace();
+    const taskId = input.task_id ? String(input.task_id).trim() : this.store.nextTaskId();
+    const existing = this.store.getTask(taskId);
+    const revision = input.revision
+      ? Number(input.revision)
+      : existing
+        ? existing.revision + 1
+        : 1;
+
+    const rawTo = Array.isArray(input.to)
+      ? input.to
+      : Array.isArray(input.assignees)
+        ? input.assignees
+        : input.assignee
+          ? [input.assignee]
+          : ['auto'];
+
+    const recipients = [...new Set(rawTo.map((v) => String(v).trim()).filter(Boolean))];
+    if (recipients.length === 0) {
+      recipients.push('auto');
+    }
+
+    const charter = readCharterStatus(this.config);
+    const payload = {
+      priority:input.priority, difficulty:input.difficulty, required_tags:input.required_tags,
+      depends_on:input.depends_on, supports:input.supports,
+      title: String(input.title || taskId).trim().slice(0, 120),
+      objective: String(input.objective || '').trim(),
+      inputs: normalizeList(input.inputs),
+      allowed_paths: normalizeList(input.allowed_paths),
+      forbidden_paths: normalizeList(input.forbidden_paths),
+      deliverables: normalizeList(input.deliverables),
+      acceptance: normalizeList(input.acceptance),
+      reviewer_id: String(input.reviewer_id || existing?.reviewer_id || 'reviewer-1').trim(),
+      supersedes: existing ? existing.revision : null,
+      risks: String(input.risks || '').trim(),
+      charter_version: charter.charter_version,
+      charter_sha256: charter.sha256_short,
+      charter_path: charter.managed_path,
+    };
+
+    if (!payload.objective) {
+      throw new CodotError('MISSING_OBJECTIVE', 'Task objective is required.');
+    }
+
+    return this.sendMessage(
+      {
+        message_id: input.message_id || `msg_${crypto.randomUUID()}`,
+        project_id: input.project_id || ws.project_id,
+        task_id: taskId,
+        revision,
+        type: 'ASSIGN',
+        from: input.from || 'commander',
+        to: recipients,
+        workspace_root: input.workspace_root || ws.workspace_root,
+        payload,
+      },
+      source
+    );
+  }
+
+  submitReview(taskId, input = {}, source = 'api') {
+    const task = this.store.getTask(taskId);
+    if (!task) {
+      throw new CodotError('TASK_NOT_FOUND', `Task ${taskId} not found.`, 404);
+    }
+    const reviewer = String(input.from || 'commander').trim();
+    const verdict = String(input.verdict || 'PASS').toUpperCase();
+    if (!['PASS', 'REWORK', 'ESCALATE'].includes(verdict)) {
+      throw new CodotError('INVALID_VERDICT', 'Verdict must be PASS, REWORK, or ESCALATE.');
+    }
+    const recipients = reviewer === 'commander'
+      ? (verdict === 'REWORK' ? task.assignees : ['relay'])
+      : ['commander'];
+
+    return this.sendMessage(
+      {
+        message_id: input.message_id || `msg_${crypto.randomUUID()}`,
+        project_id: task.project_id,
+        task_id: task.task_id,
+        revision: Number(input.revision || task.revision),
+        type: 'REVIEW',
+        from: reviewer,
+        to: recipients,
+        workspace_root: task.workspace_root,
+        payload: {
+          verdict,
+          checked_revision: Number(input.revision || task.revision),
+          evidence: String(input.evidence || '').trim(),
+          notes: String(input.notes || input.evidence || '').trim(),
+          issues: normalizeList(input.issues),
+        },
+      },
+      source
+    );
+  }
+
+  cancelTask(taskId, reason = 'Cancelled by user', from = 'commander', source = 'api') {
+    const task = this.store.getTask(taskId);
+    if (!task) {
+      throw new CodotError('TASK_NOT_FOUND', `Task ${taskId} not found.`, 404);
+    }
+    const targets = [...new Set([...(task.assignees || []), task.reviewer_id, 'relay'].filter(Boolean))];
+    return this.sendMessage(
+      {
+        project_id: task.project_id,
+        task_id: task.task_id,
+        revision: task.revision,
+        type: 'CANCEL',
+        from,
+        to: targets,
+        workspace_root: task.workspace_root,
+        payload: {
+          status: 'CANCELLED',
+          reason: String(reason || 'Cancelled by user'),
+        },
+      },
+      source
+    );
+  }
+
+  stopAll(reason = 'Emergency stop triggered from dashboard', source = 'ui') {
+    const activeStatuses = new Set(['QUEUED','ASSIGNED', 'RUNNING', 'PENDING_REVIEW', 'PENDING_FINAL', 'REWORK', 'BLOCKED']);
+    const active = this.store.listTasks().filter((t) => activeStatuses.has(t.status));
+    const cancelled = [];
+    for (const t of active.sort((a,b)=>Number(b.status==='QUEUED')-Number(a.status==='QUEUED'))) {
+      const res = this.cancelTask(t.task_id, reason, 'commander', source);
+      if (!res.duplicate) cancelled.push(t.task_id);
+    }
+    return { cancelled };
+  }
+
+  runSelfTest() {
+    const wasEnabled = this.store.isCodotEnabled();
+    if (!this.pool.snapshot().seats.find(a=>a.id==='worker-2')?.free)
+      throw new CodotError('BUSY','Self-test seat is busy.',409);
+    if (!wasEnabled) {
+      throw new CodotError('CODOT_DISABLED', 'Turn ON CoDot mode to run the loopback self-test.', 409);
+    }
+    const ws = this.store.getWorkspace();
+    const taskId = this.store.nextTaskId();
+    const markerPath = path.join(ws.workspace_root, '.codot', 'selftest', `${taskId}.txt`);
+
+    const step1 = this.createTask(
+      {
+        task_id: taskId,
+        title: `Self-Test Loopback (${taskId})`,
+        assignee: 'worker-2',
+        reviewer_id: 'reviewer-1',
+        objective: 'Simulated local relay self-test verifying ASSIGN -> ACK -> RESULT -> REVIEW -> DONE without invoking any external model.',
+        allowed_paths: [`.codot/selftest/${taskId}.txt`],
+        deliverables: [markerPath],
+        acceptance: ['Message envelope persisted, deduplicated, routed to spool, and finalized.'],
+      },
+      'selftest'
+    );
+
+    const dup = this.sendMessage(step1.message, 'selftest');
+
+    this.sendMessage(
+      {
+        project_id: ws.project_id,
+        task_id: taskId,
+        revision: 1,
+        type: 'ACK',
+        from: 'worker-2',
+        to: ['relay', 'commander'],
+        workspace_root: ws.workspace_root,
+        payload: { status: 'RUNNING', evidence: 'Loopback ACK received.' },
+      },
+      'selftest'
+    );
+
+    this.sendMessage(
+      {
+        project_id: ws.project_id,
+        task_id: taskId,
+        revision: 1,
+        type: 'RESULT',
+        from: 'worker-2',
+        to: ['reviewer-1', 'relay'],
+        workspace_root: ws.workspace_root,
+        payload: {
+          status: 'DONE',
+          artifacts: [markerPath],
+          evidence: 'Self-test simulated payload complete (NOT a real agent execution).',
+          risks: 'Simulated loopback only; real multi-agent execution must be verified separately.',
+        },
+      },
+      'selftest'
+    );
+
+    this.submitReview(
+      taskId,
+      {
+        from: this.store.getTask(taskId).reviewer_id,
+        verdict: 'PASS',
+        evidence: 'First-round loopback check passed.',
+        notes: 'Independent reviewer verified simulated envelope integrity.',
+      },
+      'selftest'
+    );
+
+    this.submitReview(
+      taskId,
+      {
+        from: 'commander',
+        verdict: 'PASS',
+        evidence: 'Commander final loopback check passed.',
+        notes: `Deduplication verified: duplicate=${dup.duplicate} (${dup.reason || 'none'})`,
+      },
+      'selftest'
+    );
+
+    return {
+      task_id: taskId,
+      dedup_verified: dup.duplicate === true,
+      final_status: this.store.getTask(taskId)?.status,
+    };
+  }
+
+  waitForEvent({ signal = null, recipient = null, afterSeq = 0, taskId = null, types = null, timeoutMs = 25000 } = {}) {
+    const typeSet = Array.isArray(types) && types.length > 0
+      ? new Set(types.map((t) => String(t).trim().toUpperCase()).filter(Boolean))
+      : null;
+
+    const existing = this.store.firstEvent(afterSeq, taskId, typeSet, recipient);
+    if (existing) {
+      return Promise.resolve({
+        matched: true,
+        message: existing,
+        task: this.store.getTask(existing.task_id),
+        latest_seq: this.store.getLatestSeq(),
+      });
+    }
+
+    const boundedTimeout = Math.min(Math.max(Number(timeoutMs) || 25000, 500), 120000);
+    return new Promise((resolve) => {
+      let settled = false;
+      const onEvent = (evt) => {
+        if (settled || evt.kind !== 'message') return;
+        const m = evt.message;
+        if (m.seq <= Number(afterSeq || 0)) return;
+        if (recipient && !m.to.includes(recipient)) return;
+        if (taskId && m.task_id !== taskId) return;
+        if (typeSet && !typeSet.has(m.type)) return;
+        settled = true;
+        clearTimeout(timer);
+        signal?.removeEventListener('abort', abort);
+        this.off('event', onEvent);
+        resolve({
+          matched: true,
+          message: m,
+          task: evt.task,
+          latest_seq: this.store.getLatestSeq(),
+        });
+      };
+      const abort = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        signal?.removeEventListener('abort',abort);
+        this.off('event', onEvent);
+        resolve({
+          matched: false,
+          timeout: true,
+          latest_seq: this.store.getLatestSeq(),
+        });
+      };
+      const timer = setTimeout(abort,boundedTimeout);
+      signal?.addEventListener('abort',abort,{once:true});
+      this.on('event', onEvent);
+    });
+  }
+
+  normalizeAndValidateEnvelope(raw) {
+    if (!raw || typeof raw !== 'object') {
+      throw new CodotError('INVALID_ENVELOPE', 'Message envelope must be a JSON object.');
+    }
+    const serialized = JSON.stringify(raw);
+    if (Buffer.byteLength(serialized, 'utf8') > MAX_MESSAGE_BYTES) {
+      throw new CodotError(
+        'PAYLOAD_TOO_LARGE',
+        `Control-plane message exceeds ${MAX_MESSAGE_BYTES} bytes. Keep large files on disk and send paths only.`,
+        413
+      );
+    }
+
+    const ws = this.store.getWorkspace();
+    const type = String(raw.type || '').trim().toUpperCase();
+    if (!MESSAGE_TYPES.includes(type)) {
+      throw new CodotError('INVALID_TYPE', `Message type must be one of: ${MESSAGE_TYPES.join(', ')}`);
+    }
+
+    const taskId = String(raw.task_id || '').trim();
+    if (!taskId || !/^[A-Za-z0-9._-]+$/.test(taskId)) {
+      throw new CodotError('INVALID_TASK_ID', 'task_id must contain only letters, numbers, dot, underscore, or dash.');
+    }
+
+    const from = String(raw.from || '').trim();
+    if (!from) {
+      throw new CodotError('INVALID_SENDER', 'from is required.');
+    }
+
+    const to = Array.isArray(raw.to) ? raw.to : (raw.to ? [raw.to] : []);
+    const recipients = [...new Set(to.map((v) => String(v).trim()).filter(Boolean))];
+    if (recipients.length === 0) {
+      throw new CodotError('INVALID_RECIPIENT', 'At least one recipient in `to` is required.');
+    }
+
+    const revision = Number(raw.revision || 1);
+    if (!Number.isInteger(revision) || revision < 1) {
+      throw new CodotError('INVALID_REVISION', 'revision must be a positive integer.');
+    }
+
+    const payload = raw.payload && typeof raw.payload === 'object' ? { ...raw.payload } : {};
+    const workspaceRoot = path.resolve(String(raw.workspace_root || ws.workspace_root));
+    if (type === 'ASSIGN') {
+      for (const field of ['allowed_paths', 'forbidden_paths']) {
+        if (!payload[field]) continue;
+        const safePaths = normalizeList(payload[field]);
+        for (const p of safePaths) {
+          assertSafeWorkspacePath(workspaceRoot, p, field);
+        }
+        payload[field] = safePaths;
+      }
+    }
+
+    return {
+      message_id: raw.message_id ? String(raw.message_id).trim() : `msg_${crypto.randomUUID()}`,
+      project_id: String(raw.project_id || ws.project_id).trim(),
+      task_id: taskId,
+      revision,
+      type,
+      from,
+      to: recipients,
+      workspace_root: workspaceRoot,
+      timestamp: raw.timestamp ? String(raw.timestamp) : new Date().toISOString(),
+      payload,
+    };
+  }
+
+  deliverToSpool(msg) {
+    try {
+      const inboxRoot = path.join(this.config.spoolDir, 'inbox');
+      const fileStem = `${String(msg.seq).padStart(6, '0')}_${msg.task_id}_r${msg.revision}_${msg.type}`;
+      for (const recipient of msg.to) {
+        if (recipient === msg.from) continue;
+        const dir = ensureDir(path.join(inboxRoot, sanitizeAgentId(recipient)));
+        fs.writeFileSync(path.join(dir, `${fileStem}.json`), JSON.stringify(msg, null, 2) + '\n', 'utf8');
+        fs.writeFileSync(path.join(dir, `${fileStem}.md`), formatMessageMarkdown(msg), 'utf8');
+      }
+    } catch {
+      // Spool write errors should not break in-memory/SQLite relay commit.
+    }
+  }
+}
+
+function hasParentTraversal(p) {
+  const parts = String(p).replace(/\\/g, '/').split('/');
+  return parts.includes('..');
+}
+
+function isAbsoluteAnyPlatform(p) {
+  const s = String(p || '').trim();
+  return path.isAbsolute(s) || /^[A-Za-z]:[\\/]/.test(s) || s.startsWith('\\\\') || s.startsWith('/');
+}
+
+function assertSafeWorkspacePath(workspaceRoot, entry, fieldName) {
+  const raw = String(entry || '').trim();
+  if (!raw) return;
+  if (hasParentTraversal(raw)) {
+    throw new CodotError('UNSAFE_PATH', `${fieldName} entry must not traverse parent directories: ${raw}`);
+  }
+  if (isAbsoluteAnyPlatform(raw)) {
+    throw new CodotError('UNSAFE_PATH', `${fieldName} entry must be relative to workspace_root: ${raw}`);
+  }
+  const baseTarget = raw.split('*')[0] || '.';
+  const resolved = path.resolve(workspaceRoot, baseTarget);
+  const rel = path.relative(workspaceRoot, resolved);
+  if (rel.startsWith('..') || path.isAbsolute(rel)) {
+    throw new CodotError('UNSAFE_PATH', `${fieldName} entry escapes workspace_root: ${raw}`);
+  }
+  // If workspace and target both exist, guard against symlink escape.
+  if (fs.existsSync(workspaceRoot) && fs.existsSync(resolved)) {
+    try {
+      const realRoot = fs.realpathSync(workspaceRoot);
+      const realTarget = fs.realpathSync(resolved);
+      const realRel = path.relative(realRoot, realTarget);
+      if (realRel.startsWith('..') || path.isAbsolute(realRel)) {
+        throw new CodotError('UNSAFE_PATH', `${fieldName} entry escapes workspace_root via symlink: ${raw}`);
+      }
+    } catch (err) {
+      if (err instanceof CodotError) throw err;
+    }
+  }
+}
+
+function normalizeList(value) {
+  if (!value) return [];
+  if (Array.isArray(value)) return value.map((v) => String(v).trim()).filter(Boolean);
+  return String(value)
+    .split(/\r?\n|,/)
+    .map((v) => v.trim())
+    .filter(Boolean);
+}
+
+function formatMessageMarkdown(msg) {
+  const p = msg.payload || {};
+  const lines = [
+    `# [CoDot][${msg.project_id}][${msg.task_id}][${msg.type}]`,
+    '',
+    `- **Message ID**: \`${msg.message_id}\``,
+    `- **Seq**: ${msg.seq}`,
+    `- **Revision**: ${msg.revision}`,
+    `- **From**: \`${msg.from}\``,
+    `- **To**: ${msg.to.map((t) => `\`${t}\``).join(', ')}`,
+    `- **Workspace**: \`${msg.workspace_root}\``,
+    `- **Timestamp**: ${msg.timestamp}`,
+    '',
+  ];
+  if (p.summary) lines.push(String(p.summary), '');
+  if (p.seat) lines.push('Seat: ' + p.seat, '');
+  if (p.assignment_seq) lines.push('Assignment seq: ' + p.assignment_seq, '');
+  if (p.title) lines.push(`## ${p.title}`, '');
+  if (p.objective) lines.push('### Objective', '', p.objective, '');
+  if (Array.isArray(p.allowed_paths) && p.allowed_paths.length) {
+    lines.push('### Allowed Paths', ...p.allowed_paths.map((x) => `- \`${x}\``), '');
+  }
+  if (Array.isArray(p.deliverables) && p.deliverables.length) {
+    lines.push('### Deliverables', ...p.deliverables.map((x) => `- ${x}`), '');
+  }
+  if (Array.isArray(p.acceptance) && p.acceptance.length) {
+    lines.push('### Acceptance Criteria', ...p.acceptance.map((x) => `- ${x}`), '');
+  }
+  if (Array.isArray(p.artifacts) && p.artifacts.length) {
+    lines.push('### Artifacts', ...p.artifacts.map((x) => `- \`${x}\``), '');
+  }
+  if (p.verdict) lines.push(`### Verdict: ${p.verdict}`, '');
+  if (p.evidence) lines.push('### Evidence', '', p.evidence, '');
+  if (p.notes && p.notes !== p.evidence) lines.push('### Notes', '', p.notes, '');
+  if (p.risks) lines.push('### Risks / Blocked', '', p.risks, '');
+  if (p.reason) lines.push('### Reason', '', p.reason, '');
+  return lines.join('\n') + '\n';
+}

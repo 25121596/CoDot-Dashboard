@@ -1,0 +1,11 @@
+node_modules/
+dist/
+work/
+.codot/
+*.db
+*.db-wal
+*.db-shm
+auth.token
+*.log
+.DS_Store
+Thumbs.db

@@ -1,0 +1,31 @@
+{
+  "name": "codot-dashboard",
+  "version": "0.2.0",
+  "description": "Lightweight local relay & graphical dashboard for multi-agent CoDot workflows (no Gmail required).",
+  "type": "module",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/25121596/CoDot-Dashboard.git"
+  },
+  "engines": {
+    "node": ">=22.13.0"
+  },
+  "bin": {
+    "codot": "./src/cli.mjs"
+  },
+  "scripts": {
+    "start": "node ./src/cli.mjs ui",
+    "serve": "node ./src/cli.mjs serve",
+    "mcp": "node ./src/cli.mjs mcp",
+    "doctor": "node ./src/cli.mjs doctor",
+    "test": "node --test ./tests/*.test.mjs"
+  },
+  "keywords": [
+    "codot",
+    "multi-agent",
+    "mcp",
+    "local-relay",
+    "dashboard"
+  ]
+}

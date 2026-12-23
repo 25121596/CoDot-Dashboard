@@ -1,0 +1,407 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+
+const DAY_MS = 24 * 60 * 60 * 1000;
+const CHUNK_SIZE = 2 * 1024 * 1024; // 2 MB streaming chunks for large rollout files
+
+export function defaultCodexSessionsDir() {
+  return path.join(os.homedir(), '.codex', 'sessions');
+}
+
+function emptyTotals() {
+  return {
+    input_tokens: 0,
+    cached_input_tokens: 0,
+    cache_write_input_tokens: 0,
+    output_tokens: 0,
+    reasoning_output_tokens: 0,
+    total_tokens: 0,
+    calls: 0,
+  };
+}
+
+function addTotals(target, delta) {
+  target.input_tokens += Number(delta.input_tokens || 0);
+  target.cached_input_tokens += Number(delta.cached_input_tokens || 0);
+  target.cache_write_input_tokens += Number(delta.cache_write_input_tokens || 0);
+  target.output_tokens += Number(delta.output_tokens || 0);
+  target.reasoning_output_tokens += Number(delta.reasoning_output_tokens || 0);
+  target.total_tokens += Number(delta.total_tokens || 0);
+  target.calls += Number(delta.calls || 0);
+}
+
+function localDayKey(isoOrDate) {
+  const d = isoOrDate instanceof Date ? isoOrDate : new Date(isoOrDate);
+  if (Number.isNaN(d.getTime())) return 'unknown';
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  return `${y}-${m}-${day}`;
+}
+
+export class CodexUsageScanner {
+  constructor(config, options = {}) {
+    this.config = config;
+    this.sessionsDir = path.resolve(options.sessionsDir || process.env.CODEX_SESSIONS_DIR || defaultCodexSessionsDir());
+    this.cachePath = path.join(config.dataDir, 'codex-usage-cache.json');
+    this.lastScanAt = 0;
+    this.lastSummary = null;
+    this.fileCache = new Map(); // filePath -> { size, mtimeMs, offset, hasUsageRecord, days, models, totals, latestRateLimits, latestRateTs, latestContextWindow, lastSessionId }
+    this.loadCache();
+  }
+
+  loadCache() {
+    if (!fs.existsSync(this.cachePath)) return;
+    try {
+      const raw = JSON.parse(fs.readFileSync(this.cachePath, 'utf8'));
+      if (raw?.version !== 1 || raw.sessionsDir !== this.sessionsDir) return;
+      for (const [fp, entry] of Object.entries(raw.files || {})) {
+        this.fileCache.set(fp, entry);
+      }
+    } catch {
+      this.fileCache.clear();
+    }
+  }
+
+  saveCache() {
+    try {
+      const files = {};
+      for (const [fp, entry] of this.fileCache.entries()) {
+        files[fp] = entry;
+      }
+      fs.writeFileSync(
+        this.cachePath,
+        JSON.stringify({ version: 1, sessionsDir: this.sessionsDir, files }),
+        'utf8'
+      );
+    } catch {
+      // Cache persistence is best-effort.
+    }
+  }
+
+  getSummary({ force = false, maxAgeMs = 15000 } = {}) {
+    const now = Date.now();
+    if (!force && this.lastSummary && now - this.lastScanAt < maxAgeMs) {
+      return this.lastSummary;
+    }
+
+    const exists = fs.existsSync(this.sessionsDir);
+    if (!exists) {
+      this.lastSummary = {
+        available: false,
+        sessions_dir: this.sessionsDir,
+        scanned_at: new Date().toISOString(),
+        file_count: 0,
+        today_key: localDayKey(new Date()),
+        today: emptyTotals(),
+        last_7d: emptyTotals(),
+        all_time: emptyTotals(),
+        by_day: [],
+        by_model: [],
+        rate_limits: null,
+        context_window: null,
+      };
+      this.lastScanAt = now;
+      return this.lastSummary;
+    }
+
+    const cutoffMs = now - 30 * DAY_MS; // Only scan recent 30 days for speed while keeping accurate 7d & today
+    const jsonlFiles = listJsonlFiles(this.sessionsDir);
+    let dirty = false;
+
+    const seenPaths = new Set();
+    for (const fileInfo of jsonlFiles) {
+      seenPaths.add(fileInfo.path);
+      const cached = this.fileCache.get(fileInfo.path);
+      if (cached && cached.size === fileInfo.size && cached.mtimeMs === fileInfo.mtimeMs) {
+        continue;
+      }
+      if (fileInfo.mtimeMs < cutoffMs && cached) {
+        continue;
+      }
+      if (fileInfo.mtimeMs < cutoffMs && !cached) {
+        continue;
+      }
+
+      const startOffset = cached && fileInfo.size >= cached.offset ? cached.offset : 0;
+      const entry = startOffset > 0
+        ? cached
+        : {
+            size: 0,
+            mtimeMs: 0,
+            offset: 0,
+            hasUsageRecord: false,
+            totals: emptyTotals(),
+            fallbackTotals: emptyTotals(),
+            days: {},
+            fallbackDays: {},
+            models: {},
+            latestRateLimits: null,
+            latestRateTs: 0,
+            latestContextWindow: null,
+            lastFallbackCum: null,
+            seenResponses: [],
+          };
+
+      const parsed = scanFileIncremental(fileInfo.path, startOffset, fileInfo.size, entry);
+      entry.size = fileInfo.size;
+      entry.mtimeMs = fileInfo.mtimeMs;
+      entry.offset = parsed.nextOffset;
+      this.fileCache.set(fileInfo.path, entry);
+      dirty = true;
+    }
+
+    // Prune deleted files
+    for (const fp of [...this.fileCache.keys()]) {
+      if (!seenPaths.has(fp)) {
+        this.fileCache.delete(fp);
+        dirty = true;
+      }
+    }
+
+    if (dirty) {
+      this.saveCache();
+    }
+
+    const todayKey = localDayKey(new Date(now));
+    const last7Keys = new Set();
+    for (let i = 0; i < 7; i++) {
+      last7Keys.add(localDayKey(new Date(now - i * DAY_MS)));
+    }
+
+    const today = emptyTotals();
+    const last7 = emptyTotals();
+    const allTime = emptyTotals();
+    const dayMap = new Map();
+    const modelMap = new Map();
+    let bestRateLimits = null;
+    let bestRateTs = 0;
+    let contextWindow = null;
+
+    for (const entry of this.fileCache.values()) {
+      const useFallback = !entry.hasUsageRecord;
+      const sourceTotals = useFallback ? (entry.fallbackTotals || emptyTotals()) : (entry.totals || emptyTotals());
+      const sourceDays = useFallback ? (entry.fallbackDays || {}) : (entry.days || {});
+
+      addTotals(allTime, sourceTotals);
+
+      for (const [dayKey, dTotals] of Object.entries(sourceDays)) {
+        if (!dayMap.has(dayKey)) dayMap.set(dayKey, emptyTotals());
+        addTotals(dayMap.get(dayKey), dTotals);
+        if (dayKey === todayKey) addTotals(today, dTotals);
+        if (last7Keys.has(dayKey)) addTotals(last7, dTotals);
+      }
+
+      for (const [model, mTotals] of Object.entries(entry.models || {})) {
+        if (!modelMap.has(model)) modelMap.set(model, emptyTotals());
+        addTotals(modelMap.get(model), mTotals);
+      }
+
+      if (entry.latestRateLimits && (entry.latestRateTs || 0) >= bestRateTs) {
+        bestRateTs = entry.latestRateTs || 0;
+        bestRateLimits = entry.latestRateLimits;
+        contextWindow = entry.latestContextWindow || contextWindow;
+      }
+    }
+
+    const byDay = [...dayMap.entries()]
+      .sort((a, b) => a[0].localeCompare(b[0]))
+      .slice(-7)
+      .map(([day, totals]) => ({ day, ...totals }));
+
+    const byModel = [...modelMap.entries()]
+      .map(([model, totals]) => ({ model, ...totals }))
+      .sort((a, b) => b.total_tokens - a.total_tokens);
+
+    this.lastSummary = {
+      available: true,
+      sessions_dir: this.sessionsDir,
+      scanned_at: new Date(now).toISOString(),
+      file_count: this.fileCache.size,
+      today_key: todayKey,
+      today,
+      last_7d: last7,
+      all_time: allTime,
+      by_day: byDay,
+      by_model: byModel,
+      rate_limits: bestRateLimits,
+      context_window: contextWindow,
+    };
+    this.lastScanAt = now;
+    return this.lastSummary;
+  }
+}
+
+function listJsonlFiles(rootDir) {
+  const out = [];
+  const stack = [rootDir];
+  while (stack.length > 0) {
+    const dir = stack.pop();
+    let entries;
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const e of entries) {
+      const full = path.join(dir, e.name);
+      if (e.isDirectory()) {
+        stack.push(full);
+      } else if (e.isFile() && e.name.toLowerCase().endsWith('.jsonl')) {
+        try {
+          const st = fs.statSync(full);
+          out.push({ path: full, size: st.size, mtimeMs: st.mtimeMs });
+        } catch {
+          // ignore racing files
+        }
+      }
+    }
+  }
+  return out;
+}
+
+function scanFileIncremental(filePath, startOffset, fileSize, entry) {
+  const fd = fs.openSync(filePath, 'r');
+  const seenSet = new Set(entry.seenResponses || []);
+  let offset = startOffset;
+  let leftover = Buffer.alloc(0);
+
+  try {
+    const buf = Buffer.allocUnsafe(Math.min(CHUNK_SIZE, Math.max(fileSize - startOffset, 1)));
+    while (offset < fileSize) {
+      const toRead = Math.min(buf.length, fileSize - offset);
+      const bytesRead = fs.readSync(fd, buf, 0, toRead, offset);
+      if (bytesRead <= 0) break;
+
+      const slice = buf.subarray(0, bytesRead);
+      const combined = leftover.length > 0 ? Buffer.concat([leftover, slice]) : slice;
+      let lineStart = 0;
+
+      for (let i = 0; i < combined.length; i++) {
+        if (combined[i] === 0x0a) {
+          const lineBuf = combined.subarray(lineStart, i);
+          lineStart = i + 1;
+          processLine(lineBuf, entry, seenSet);
+        }
+      }
+
+      leftover = Buffer.from(combined.subarray(lineStart));
+      offset += bytesRead;
+    }
+  } finally {
+    fs.closeSync(fd);
+  }
+
+  // Keep seenResponses bounded to prevent cache bloat.
+  if (seenSet.size > 4000) {
+    entry.seenResponses = [...seenSet].slice(-2000);
+  } else {
+    entry.seenResponses = [...seenSet];
+  }
+
+  // Only commit complete newline-terminated bytes so partial trailing writes re-read cleanly next tick.
+  return { nextOffset: offset - leftover.length };
+}
+
+function processLine(lineBuf, entry, seenSet) {
+  if (lineBuf.length < 20) return;
+  const line = lineBuf.toString('utf8');
+  const isUsageRecord = line.includes('"token_usage_record"');
+  const isTokenCount = !isUsageRecord && line.includes('"token_count"');
+  if (!isUsageRecord && !isTokenCount) return;
+
+  let obj;
+  try {
+    obj = JSON.parse(line);
+  } catch {
+    return;
+  }
+
+  const tsMs = Date.parse(obj.timestamp || '');
+  const dayKey = Number.isNaN(tsMs) ? 'unknown' : localDayKey(new Date(tsMs));
+
+  if (obj.type === 'token_usage_record' && obj.payload?.usage) {
+    const respId = obj.payload.response_id;
+    if (respId) {
+      if (seenSet.has(respId)) return;
+      seenSet.add(respId);
+    }
+    entry.hasUsageRecord = true;
+    const u = obj.payload.usage;
+    const delta = {
+      input_tokens: Number(u.input_tokens || 0),
+      cached_input_tokens: Number(u.cached_input_tokens || 0),
+      cache_write_input_tokens: Number(u.cache_write_input_tokens || 0),
+      output_tokens: Number(u.output_tokens || 0),
+      reasoning_output_tokens: Number(u.reasoning_output_tokens || 0),
+      total_tokens: Number(u.total_tokens || (Number(u.input_tokens || 0) + Number(u.output_tokens || 0))),
+      calls: 1,
+    };
+    addTotals(entry.totals, delta);
+    if (!entry.days[dayKey]) entry.days[dayKey] = emptyTotals();
+    addTotals(entry.days[dayKey], delta);
+    const model = String(obj.payload.model || 'unknown');
+    if (!entry.models[model]) entry.models[model] = emptyTotals();
+    addTotals(entry.models[model], delta);
+    return;
+  }
+
+  if (obj.type === 'event_msg' && obj.payload?.type === 'token_count') {
+    const info = obj.payload.info;
+    if (obj.payload.rate_limits && (!Number.isNaN(tsMs) ? tsMs : Date.now()) >= (entry.latestRateTs || 0)) {
+      entry.latestRateLimits = sanitizeRateLimits(obj.payload.rate_limits);
+      entry.latestRateTs = !Number.isNaN(tsMs) ? tsMs : Date.now();
+      entry.latestContextWindow = info?.model_context_window || entry.latestContextWindow;
+    }
+
+    // Fallback delta tracking for older sessions that lack token_usage_record.
+    const cum = info?.total_token_usage;
+    if (cum) {
+      const prev = entry.lastFallbackCum || emptyTotals();
+      const delta = {
+        input_tokens: Math.max(0, Number(cum.input_tokens || 0) - Number(prev.input_tokens || 0)),
+        cached_input_tokens: Math.max(0, Number(cum.cached_input_tokens || 0) - Number(prev.cached_input_tokens || 0)),
+        cache_write_input_tokens: Math.max(0, Number(cum.cache_write_input_tokens || 0) - Number(prev.cache_write_input_tokens || 0)),
+        output_tokens: Math.max(0, Number(cum.output_tokens || 0) - Number(prev.output_tokens || 0)),
+        reasoning_output_tokens: Math.max(0, Number(cum.reasoning_output_tokens || 0) - Number(prev.reasoning_output_tokens || 0)),
+        total_tokens: Math.max(0, Number(cum.total_tokens || 0) - Number(prev.total_tokens || 0)),
+        calls: Number(cum.total_tokens || 0) > Number(prev.total_tokens || 0) ? 1 : 0,
+      };
+      if (delta.total_tokens > 0) {
+        addTotals(entry.fallbackTotals, delta);
+        if (!entry.fallbackDays[dayKey]) entry.fallbackDays[dayKey] = emptyTotals();
+        addTotals(entry.fallbackDays[dayKey], delta);
+      }
+      entry.lastFallbackCum = {
+        input_tokens: Number(cum.input_tokens || 0),
+        cached_input_tokens: Number(cum.cached_input_tokens || 0),
+        cache_write_input_tokens: Number(cum.cache_write_input_tokens || 0),
+        output_tokens: Number(cum.output_tokens || 0),
+        reasoning_output_tokens: Number(cum.reasoning_output_tokens || 0),
+        total_tokens: Number(cum.total_tokens || 0),
+      };
+    }
+  }
+}
+
+function sanitizeRateLimits(rl) {
+  return {
+    plan_type: rl.plan_type || null,
+    primary: rl.primary
+      ? {
+          used_percent: Number(rl.primary.used_percent || 0),
+          window_minutes: Number(rl.primary.window_minutes || 300),
+          resets_at: rl.primary.resets_at ? Number(rl.primary.resets_at) : null,
+        }
+      : null,
+    secondary: rl.secondary
+      ? {
+          used_percent: Number(rl.secondary.used_percent || 0),
+          window_minutes: Number(rl.secondary.window_minutes || 10080),
+          resets_at: rl.secondary.resets_at ? Number(rl.secondary.resets_at) : null,
+        }
+      : null,
+    rate_limit_reached_type: rl.rate_limit_reached_type || null,
+  };
+}

@@ -1,0 +1,229 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>CoDot Dashboard</title>
+  <link rel="icon" type="image/png" href="/assets/icon.png" />
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <div id="auth-gate" class="auth-gate hidden">
+    <div class="auth-card">
+      <h2>连接本地 CoDot Relay</h2>
+      <p class="muted">请从启动链接打开仪表盘，或粘贴本机 <code>auth.token</code> 内容。</p>
+      <input id="auth-token-input" type="password" placeholder="粘贴 Bearer Token" />
+      <button id="auth-submit-btn" class="btn btn-primary">连接</button>
+      <p id="auth-error" class="error-text hidden"></p>
+    </div>
+  </div>
+
+  <div id="app" class="app-shell">
+    <header class="topbar">
+      <div class="brand-group">
+        <img src="/assets/icon.png" alt="CoDot" class="brand-avatar" />
+        <div class="logo-dot" id="sse-dot" title="实时连接状态"></div>
+        <div>
+          <div class="brand-title">CoDot Dashboard</div>
+          <button id="workspace-pill" class="workspace-pill" title="点击修改项目目录">loading...</button>
+        </div>
+      </div>
+
+      <div class="mode-switch-wrap">
+        <span class="mode-label">CoDot 模式</span>
+        <button id="codot-toggle" class="toggle-switch" role="switch" aria-checked="true" title="开启或关闭 CoDot 多代理中转">
+          <span class="toggle-thumb"></span>
+          <span class="toggle-text" id="codot-toggle-text">ON</span>
+        </button>
+      </div>
+
+      <div class="actions-group">
+        <button id="btn-update" class="btn version-pill" title="查看宪章注入状态与检查软件更新">v0.1.0 · 宪章</button>
+        <button id="btn-selftest" class="btn" title="运行本地回环自检（不调用真实模型）">回环自检</button>
+        <button id="btn-connect" class="btn">接入配置</button>
+        <button id="btn-export" class="btn">导出日志</button>
+        <button id="btn-stop-all" class="btn btn-danger">全部停工</button>
+      </div>
+    </header>
+
+    <div id="paused-banner" class="banner banner-warn hidden">
+      CoDot 模式当前已关闭（<strong>OFF</strong>）：已暂停新任务派工，仅保留状态监测与 <code>CANCEL</code> 终止信号。
+    </div>
+
+    <div id="conflict-banner" class="banner banner-danger hidden"></div>
+
+    <section class="summary-section">
+      <div id="summary-strip" class="summary-strip"></div>
+      <div id="codex-usage-bar" class="usage-bar"></div>
+    </section>
+
+    <section class="roster-section">
+      <div class="section-head">
+        <span>团队与子代理实时状态</span>
+        <div class="head-controls">
+          <div class="reviewer-ctrl" title="动态调整首轮审核员上限（1–3人），空闲子代理自动补位，跳过作者与忙于其他工作的代理">
+            <span class="muted small">审核员上限</span>
+            <div class="seg-group" id="reviewer-seg">
+              <button type="button" class="seg-btn" data-rev-max="1">1</button>
+              <button type="button" class="seg-btn" data-rev-max="2">2</button>
+              <button type="button" class="seg-btn" data-rev-max="3">3</button>
+            </div>
+            <button type="button" class="btn btn-sm" id="btn-rebalance-reviewers">重平衡</button>
+          </div>
+          <span class="muted small" id="metrics-summary">0 任务 · Seq 0</span>
+        </div>
+      </div>
+      <div id="roster-grid" class="roster-grid"></div>
+    </section>
+
+    <main class="main-grid">
+      <section class="board-section">
+        <div class="section-head">
+          <span>协同任务泳道（只读监测）</span>
+          <span class="muted small">点击卡片查看详情 / 证据 / 终止任务</span>
+        </div>
+        <div class="pool-tools">
+          <span id="pool-summary" class="muted small"></span>
+          <button id="history-toggle" class="btn" hidden></button>
+          <button id="history-clear" class="btn">清除已完成</button>
+          <button id="history-restore" class="btn" hidden>恢复已清除</button>
+        </div>
+        <div id="kanban-board" class="kanban-board"></div>
+      </section>
+
+      <aside class="feed-section">
+        <div class="section-head">
+          <span>实时中转流</span>
+          <select id="feed-filter-type" class="mini-select" aria-label="按消息类型筛选">
+            <option value="">全部类型</option>
+            <option value="ASSIGN">ASSIGN</option>
+            <option value="ACK">ACK</option>
+            <option value="PROGRESS">PROGRESS</option>
+            <option value="BLOCKED">BLOCKED</option>
+            <option value="RESULT">RESULT</option>
+            <option value="REVIEW">REVIEW</option>
+            <option value="CANCEL">CANCEL</option>
+          </select>
+        </div>
+        <div id="feed-list" class="feed-list"></div>
+      </aside>
+    </main>
+  </div>
+
+  <!-- Task Detail Modal (Read-only + Stop) -->
+  <div id="modal-task-detail" class="modal hidden">
+    <div class="modal-backdrop" data-close="modal-task-detail"></div>
+    <div class="modal-card modal-wide">
+      <div class="modal-head">
+        <h3 id="detail-title">TASK</h3>
+        <button class="icon-btn" data-close="modal-task-detail">&times;</button>
+      </div>
+      <div id="detail-body" class="detail-body"></div>
+      <div class="modal-foot detail-actions" id="detail-actions"></div>
+    </div>
+  </div>
+
+  <!-- Codex Usage Detail Modal -->
+  <div id="modal-usage" class="modal hidden">
+    <div class="modal-backdrop" data-close="modal-usage"></div>
+    <div class="modal-card modal-wide">
+      <div class="modal-head">
+        <h3>Codex 本机真实用量与配额</h3>
+        <button class="icon-btn" data-close="modal-usage">&times;</button>
+      </div>
+      <div id="usage-modal-body" class="detail-body"></div>
+      <div class="modal-foot">
+        <button type="button" class="btn" id="btn-refresh-usage-modal">立即刷新</button>
+        <button type="button" class="btn btn-primary" data-close="modal-usage">关闭</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Update & Charter Modal -->
+  <div id="modal-update" class="modal hidden">
+    <div class="modal-backdrop" data-close="modal-update"></div>
+    <div class="modal-card modal-wide">
+      <div class="modal-head">
+        <h3>更新软件与宪章</h3>
+        <button class="icon-btn" data-close="modal-update">&times;</button>
+      </div>
+      <div class="detail-body">
+        <div class="sub-block">
+          <h4>当前宪章状态（首次打开已自动注入）</h4>
+          <div class="kv-box" id="charter-status-box"></div>
+          <div class="btn-row" style="margin-top:8px">
+            <button type="button" class="btn btn-sm" id="btn-reinject-charter">重新注入当前宪章</button>
+            <button type="button" class="btn btn-sm" id="btn-sync-agents">安全同步指针到 Codex AGENTS.md</button>
+          </div>
+          <div class="muted small" id="agents-md-hint" style="margin-top:6px"></div>
+        </div>
+        <div class="sub-block">
+          <h4>GitHub Release 更新</h4>
+          <form id="form-update-repo" class="form-row-inline">
+            <input id="update-repo-input" placeholder="GitHub 仓库（如 owner/codot）" />
+            <button type="submit" class="btn">保存仓库</button>
+            <button type="button" class="btn btn-primary" id="btn-check-update">检查更新</button>
+          </form>
+          <div id="update-result-box" class="kv-box" style="margin-top:10px"></div>
+          <div class="btn-row" style="margin-top:8px">
+            <button type="button" class="btn btn-success hidden" id="btn-apply-update">一键更新软件与宪章</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Connect / Settings Modal -->
+  <div id="modal-connect" class="modal hidden">
+    <div class="modal-backdrop" data-close="modal-connect"></div>
+    <div class="modal-card modal-wide">
+      <div class="modal-head">
+        <h3>接入配置与工作区</h3>
+        <button class="icon-btn" data-close="modal-connect">&times;</button>
+      </div>
+      <div class="detail-body">
+        <div class="sub-block">
+          <h4>共享项目目录</h4>
+          <form id="form-workspace" class="form-row-inline">
+            <input id="ws-project-input" placeholder="project_id" style="max-width:140px" />
+            <input id="ws-root-input" placeholder="本地项目根目录绝对路径" />
+            <button type="submit" class="btn btn-primary">保存</button>
+          </form>
+        </div>
+        <div class="sub-block">
+          <div class="sub-head">
+            <h4>Codex MCP（支持一键自动写入）</h4>
+            <div class="btn-row">
+              <button type="button" class="btn btn-primary btn-sm" id="btn-install-mcp">一键配置 Codex MCP</button>
+              <button type="button" class="btn btn-sm" id="btn-copy-mcp">复制 JSON</button>
+            </div>
+          </div>
+          <div id="mcp-status-hint" class="muted small" style="margin-bottom:6px"></div>
+          <pre id="mcp-snippet" class="code-box"></pre>
+        </div>
+        <div class="sub-block">
+          <h4>唤醒 Dot 说明（Wakeup Ping）</h4>
+          <div class="muted small">
+            本地中转负责状态、派工信封、审计与急停；若 Dot 处于休眠态，需要通过你本机配置好的<strong>极简唤醒邮件</strong>（只发 <code>[CoDot][WAKE]</code> 提醒，不传代码/正文/数据）唤起 Dot，醒来后再从本地 <code>spool/inbox/</code> 读取任务。
+          </div>
+        </div>
+        <div class="sub-block">
+          <h4>子代理上报「其他工作」示例</h4>
+          <pre class="code-box">codot heartbeat --agent worker-2 --scope other --activity "正在调试其他项目" --project other-proj</pre>
+        </div>
+        <div class="sub-block">
+          <h4>本地文件投递箱（Spool，兜底无 MCP 代理）</h4>
+          <div class="kv-box">
+            <div><span class="muted">Spool 根目录：</span><code id="spool-dir-text"></code></div>
+            <div><span class="muted">投递回报/心跳放入：</span><code>outbox/*.json</code></div>
+            <div><span class="muted">读取派工目录：</span><code>inbox/&lt;agent-id&gt;/</code></div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div id="toast" class="toast hidden"></div>
+  <script src="/app.js" type="module"></script>
+</body>
+</html>

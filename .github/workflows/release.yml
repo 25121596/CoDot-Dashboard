@@ -1,0 +1,75 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - name: Run tests
+        run: npm test
+
+  build-windows:
+    needs: test
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+      - name: Build CoDot.exe, universal zip, and CoDot-Setup installer
+        shell: pwsh
+        run: |
+          ./scripts/build-installer.ps1
+          New-Item -ItemType Directory -Force -Path dist/upload | Out-Null
+          Copy-Item dist/CoDot-Setup-v*.exe dist/upload/
+          Copy-Item dist/codot-v*-universal.zip dist/upload/
+          Copy-Item dist/CoDot.exe dist/upload/
+          Copy-Item scripts/install.ps1 dist/upload/
+          Copy-Item scripts/install.sh dist/upload/
+      - name: Upload Windows artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-windows
+          path: dist/upload/*
+
+  build-unix-and-publish:
+    needs: [test, build-windows]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+      - name: Download Windows artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: release-windows
+          path: dist/assets
+      - name: Package universal tar.gz and checksums
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION="${GITHUB_REF_NAME:-v0.2.0}"
+          STAGE="dist/codot-${VERSION}"
+          mkdir -p "$STAGE" dist/assets
+          cp -r src ui desktop codex-plugin scripts docs CHARTER.md README.md LICENSE package.json "$STAGE/"
+          tar -czf "dist/assets/codot-${VERSION}-universal.tar.gz" -C dist "codot-${VERSION}"
+          (cd dist/assets && sha256sum CoDot* codot-* install.* > SHA256SUMS.txt)
+          ls -la dist/assets
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/assets/*
+          generate_release_notes: true

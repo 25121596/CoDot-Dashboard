@@ -1,0 +1,405 @@
+#!/usr/bin/env node
+import { spawn } from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
+import { createCodotServer } from './adapters/server.mjs';
+import { runMcpStdio } from './adapters/mcp.mjs';
+import { getCodexMcpStatus, installCodexMcp } from './core/mcpSetup.mjs';
+import { loadOrCreateConfig } from './core/config.mjs';
+import { CodotService } from './core/service.mjs';
+import { SpoolWatcher } from './core/spool.mjs';
+import { CodotStore } from './core/store.mjs';
+
+const args = process.argv.slice(2);
+const command = (args[0] && !args[0].startsWith('--')) ? args[0] : 'ui';
+const flags = parseFlags(args.slice(args[0] && !args[0].startsWith('--') ? 1 : 0));
+
+const config = loadOrCreateConfig({
+  dataDir: flags['data-dir'],
+  port: flags.port ? Number(flags.port) : undefined,
+  workspaceRoot: flags.workspace,
+  projectId: flags.project,
+});
+
+main().catch((err) => {
+  console.error(`[codot] ${err?.message || String(err)}`);
+  process.exit(1);
+});
+
+async function main() {
+  switch (command) {
+    case 'ui':
+    case 'start':
+      return startServer({ openBrowser: true });
+    case 'serve':
+      return startServer({ openBrowser: false });
+    case 'mcp':
+      return runMcpStdio(config);
+    case 'standby':
+      return standby(flags.agent,flags.after);
+    case 'pool':
+      return console.log(JSON.stringify(await apiCall('GET','/api/pool'),null,2));
+    case 'profile':
+      return console.log(JSON.stringify(await apiCall('POST','/api/pool/profile',{agent_id:flags.agent,tags:flags.tags?.split(','),max_difficulty:flags.max}),null,2));
+    case 'status':
+      return printStatus();
+    case 'toggle':
+      return toggleMode(args[1]);
+    case 'assign':
+      return cliAssign();
+    case 'report':
+      return cliReport();
+    case 'review':
+      return cliReview();
+    case 'next':
+      return cliNext();
+    case 'heartbeat':
+      return cliHeartbeat();
+    case 'charter':
+      return cliCharter(args[1]);
+    case 'update':
+      return cliUpdate(args[1]);
+    case 'usage':
+      return cliUsage();
+    case 'mcp-install':
+      return cliMcpInstall();
+    case 'mcp-status':
+      return console.log(JSON.stringify(getCodexMcpStatus(config), null, 2));
+    case 'reviewers':
+      return cliReviewers(args[1]);
+    case 'doctor':
+      return runDoctor();
+    case 'help':
+    case '--help':
+    case '-h':
+      return printHelp();
+    default:
+      throw new Error(`Unknown command "${command}". Run "codot help" for usage.`);
+  }
+}
+
+async function startServer({ openBrowser }) {
+  const store = new CodotStore(config.dbPath, config);
+  const service = new CodotService(config, store);
+  const spool = new SpoolWatcher(config.spoolDir, service, 600, { settleMs: 1200 });
+  const server = createCodotServer(config, service);
+
+  const launchUrl = `${config.baseUrl}/#token=${encodeURIComponent(config.token)}`;
+
+  server.on('error', (err) => {
+    if (err.code === 'EADDRINUSE') {
+      console.log(`[codot] Already running at ${config.baseUrl}`);
+      if (openBrowser) openAppWindow(launchUrl);
+      process.exit(0);
+    }
+    throw err;
+  });
+
+  server.listen(config.port, config.host, () => {
+    spool.start();
+    service.startBackgroundLoop({ rebalanceIntervalMs: 5000, usageIntervalMs: 15000 });
+    console.log('');
+    console.log('  CoDot Dashboard is running');
+    console.log(`  URL:    ${config.baseUrl}`);
+    console.log(`  Spool:  ${config.spoolDir}`);
+    console.log(`  Data:   ${config.dataDir}`);
+    console.log(`  Token:  ${config.tokenPath}`);
+    console.log('');
+    if (openBrowser) {
+      openAppWindow(launchUrl);
+    }
+  });
+
+  const shutdown = () => {
+    service.stopBackgroundLoop();
+    spool.stop();
+    server.close(() => {
+      store.close();
+      process.exit(0);
+    });
+  };
+  process.on('SIGINT', shutdown);
+  process.on('SIGTERM', shutdown);
+}
+
+function openAppWindow(url) {
+  if (process.platform === 'win32') {
+    const candidates = [
+      path.join(process.env['ProgramFiles(x86)'] || '', 'Microsoft/Edge/Application/msedge.exe'),
+      path.join(process.env.ProgramFiles || '', 'Microsoft/Edge/Application/msedge.exe'),
+      path.join(process.env.ProgramFiles || '', 'Google/Chrome/Application/chrome.exe'),
+      path.join(process.env.LOCALAPPDATA || '', 'Google/Chrome/Application/chrome.exe'),
+    ];
+    const browser = candidates.find((p) => p && fs.existsSync(p));
+    if (browser) {
+      spawn(browser, [`--app=${url}`, '--window-size=1280,820'], { detached: true, stdio: 'ignore' }).unref();
+      return;
+    }
+    spawn('cmd', ['/c', 'start', '', url], { detached: true, stdio: 'ignore' }).unref();
+    return;
+  }
+  if (process.platform === 'darwin') {
+    spawn('open', [url], { detached: true, stdio: 'ignore' }).unref();
+    return;
+  }
+  spawn('xdg-open', [url], { detached: true, stdio: 'ignore' }).unref();
+}
+
+async function apiCall(method, pathname, body) {
+  const res = await fetch(`${config.baseUrl}${pathname}`, {
+    method,
+    headers: {
+      Authorization: `Bearer ${config.token}`,
+      ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}),
+    },
+    ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.message || `HTTP ${res.status}`);
+  return data;
+}
+
+async function standby(seat, after) {
+  if (!seat) throw new Error('Use standby --agent <seat> [--after <seq>]');
+  let cursor = Number(after)||0, backoff=1000;
+  for (;;) {
+    try {
+      const q = new URLSearchParams({seat,after_seq:String(cursor),timeout_ms:'90000'});
+      const event = await apiCall('GET','/api/standby?'+q);
+      if (event.paused) {
+        await new Promise(resolve=>setTimeout(resolve,5000));
+        continue;
+      }
+      if (event.matched) console.log(JSON.stringify(event));
+      cursor = event.next_seq;
+      backoff=1000;
+    } catch (e) {
+      if (!e.cause) throw e;
+      await new Promise(resolve=>setTimeout(resolve,backoff));
+      backoff=Math.min(15000,backoff*2);
+    }
+  }
+}
+
+async function printStatus() {
+  const state = await apiCall('GET', '/api/state');
+  console.log(`CoDot Mode: ${state.codot_enabled ? 'ON' : 'OFF'}`);
+  console.log(`Workspace:  ${state.workspace_root} (${state.project_id})`);
+  console.log(`Tasks:      ${state.tasks.length} | Conflicts: ${state.conflicts.length} | Seq: ${state.latest_seq}`);
+  for (const t of state.tasks.slice(0, 15)) {
+    console.log(`  - ${t.task_id} r${t.revision} [${t.status}] ${t.title} -> ${t.assignees.join(',')}`);
+  }
+}
+
+async function toggleMode(val) {
+  const norm = String(val || '').toLowerCase();
+  if (!['on', 'off', 'true', 'false'].includes(norm)) {
+    throw new Error('Usage: codot toggle on|off');
+  }
+  const enabled = norm === 'on' || norm === 'true';
+  const res = await apiCall('POST', '/api/mode', { enabled, source: 'cli' });
+  console.log(`CoDot mode is now ${res.codot_enabled ? 'ON' : 'OFF'}`);
+}
+
+async function cliAssign() {
+  const res = await apiCall('POST', '/api/tasks', {
+    task_id: flags.task,
+    title: flags.title,
+    objective: flags.objective,
+    assignee: flags.to || 'auto',
+    priority:flags.priority,difficulty:flags.difficulty,required_tags:flags.tags?.split(','),
+    depends_on:flags.depends?.split(','),supports:flags.supports,
+    reviewer_id: flags.reviewer || 'reviewer-1',
+    allowed_paths: flags.paths ? String(flags.paths).split(',') : [],
+    deliverables: flags.deliverables ? String(flags.deliverables).split(',') : [],
+    acceptance: flags.acceptance ? String(flags.acceptance).split(',') : [],
+    source: 'cli',
+  });
+  console.log(JSON.stringify(res, null, 2));
+}
+
+async function cliReport() {
+  const res = await apiCall('POST', '/api/messages', {
+    task_id: flags.task,
+    revision: Number(flags.rev || 1),
+    type: String(flags.type || 'RESULT').toUpperCase(),
+    from: flags.from || 'worker-2',
+    to: String(flags.to || 'reviewer-1,relay').split(','),
+    payload: {
+      status: flags.status || 'DONE',
+      evidence: flags.evidence || '',
+      risks: flags.risks || '',
+      artifacts: flags.artifacts ? String(flags.artifacts).split(',') : [],
+    },
+    source: 'cli',
+  });
+  console.log(JSON.stringify(res, null, 2));
+}
+
+async function cliReview() {
+  const res = await apiCall('POST', `/api/tasks/${encodeURIComponent(flags.task)}/review`, {
+    from: flags.from || 'commander',
+    verdict: String(flags.verdict || 'PASS').toUpperCase(),
+    evidence: flags.evidence || '',
+    notes: flags.notes || '',
+    source: 'cli',
+  });
+  console.log(JSON.stringify(res, null, 2));
+}
+
+async function cliNext() {
+  const afterSeq = Number(flags['after-seq'] || 0);
+  const timeoutMs = flags.wait ? Number(flags.timeout || 60000) : 500;
+  const qs = new URLSearchParams({
+    after_seq: String(afterSeq),
+    timeout_ms: String(timeoutMs),
+  });
+  if (flags.task) qs.set('task_id', flags.task);
+  if (flags.types) qs.set('types', flags.types);
+  const res = await apiCall('GET', `/api/wait?${qs.toString()}`);
+  console.log(JSON.stringify(res, null, 2));
+}
+
+async function cliHeartbeat() {
+  const res = await apiCall('POST', '/api/agents/heartbeat', {
+    agent_id: flags.agent || flags.from || 'worker-2',
+    scope: String(flags.scope || 'OTHER').toUpperCase(),
+    activity: flags.activity || '',
+    project: flags.project || null,
+    task_id: flags.task || null,
+    source: 'cli',
+  });
+  console.log(JSON.stringify(res, null, 2));
+}
+
+async function cliCharter(sub = 'status') {
+  if (sub === 'inject') {
+    const res = await apiCall('POST', '/api/charter/inject', { reason: 'cli' });
+    console.log(JSON.stringify(res, null, 2));
+    return;
+  }
+  if (sub === 'sync-agents') {
+    const res = await apiCall('POST', '/api/charter/sync-agents', {});
+    console.log(JSON.stringify(res, null, 2));
+    return;
+  }
+  const res = await apiCall('GET', '/api/charter');
+  console.log(`Charter v${res.charter_version} (sha256:${res.sha256_short})`);
+  console.log(`Managed path: ${res.managed_path}`);
+  console.log(`Injected at:  ${res.injected_at || 'N/A'}`);
+}
+
+async function cliUpdate(sub = 'check') {
+  if (sub === 'apply') {
+    const res = await apiCall('POST', '/api/update/apply', {});
+    console.log(JSON.stringify(res, null, 2));
+    return;
+  }
+  const res = await apiCall('POST', '/api/update/check', flags.repo ? { repo: flags.repo } : {});
+  console.log(JSON.stringify(res, null, 2));
+}
+
+async function cliUsage() {
+  const res = await apiCall('GET', '/api/codex-usage?refresh=1');
+  if (!res.available) {
+    console.log(`Codex sessions not found at: ${res.sessions_dir}`);
+    return;
+  }
+  const fmt = (n) => Number(n || 0).toLocaleString();
+  console.log(`Today tokens:     ${fmt(res.today?.total_tokens)} (in=${fmt(res.today?.input_tokens)}, cached=${fmt(res.today?.cached_input_tokens)}, out=${fmt(res.today?.output_tokens)}, reasoning=${fmt(res.today?.reasoning_output_tokens)})`);
+  console.log(`Last 7d tokens:   ${fmt(res.last_7d?.total_tokens)}`);
+  if (res.codot_on_delta_tokens !== null && res.codot_on_delta_tokens !== undefined) {
+    console.log(`CoDot ON delta:   +${fmt(res.codot_on_delta_tokens)} tokens`);
+  }
+  if (res.rate_limits?.primary) {
+    console.log(`5h quota used:    ${res.rate_limits.primary.used_percent}%`);
+  }
+  if (res.rate_limits?.secondary) {
+    console.log(`7d quota used:    ${res.rate_limits.secondary.used_percent}%`);
+  }
+}
+
+async function cliReviewers(sub = 'rebalance') {
+  if (['1', '2', '3'].includes(String(sub))) {
+    const res = await apiCall('POST', '/api/reviewers/config', { max_reviewers: Number(sub), source: 'cli' });
+    console.log(JSON.stringify(res, null, 2));
+    return;
+  }
+  const res = await apiCall('POST', '/api/reviewers/rebalance', { source: 'cli' });
+  console.log(JSON.stringify(res, null, 2));
+}
+
+function cliMcpInstall() {
+  const res = installCodexMcp(config, {
+    configPath: flags.config || undefined,
+    overwriteExisting: Boolean(flags.overwrite),
+  });
+  console.log(res.message);
+}
+
+async function runDoctor() {
+  console.log(`Node.js:    ${process.version}`);
+  console.log(`Data dir:   ${config.dataDir}`);
+  console.log(`Spool dir:  ${config.spoolDir}`);
+  try {
+    const health = await fetch(`${config.baseUrl}/api/health`);
+    if (health.ok) {
+      const data = await health.json();
+      console.log(`Daemon:     ONLINE (${config.baseUrl}, CoDot=${data.codot_enabled ? 'ON' : 'OFF'}, seq=${data.latest_seq})`);
+    } else {
+      console.log(`Daemon:     HTTP ${health.status}`);
+    }
+  } catch {
+    console.log(`Daemon:     OFFLINE (run "codot ui" or "codot serve" to start)`);
+  }
+  console.log(`Spool R/W:  ${fs.existsSync(path.join(config.spoolDir, 'outbox')) ? 'OK' : 'MISSING'}`);
+}
+
+function parseFlags(argv) {
+  const out = {};
+  for (let i = 0; i < argv.length; i++) {
+    const token = argv[i];
+    if (!token.startsWith('--')) continue;
+    const eq = token.indexOf('=');
+    if (eq !== -1) {
+      out[token.slice(2, eq)] = token.slice(eq + 1);
+    } else {
+      const key = token.slice(2);
+      const next = argv[i + 1];
+      if (next !== undefined && !next.startsWith('--')) {
+        out[key] = next;
+        i++;
+      } else {
+        out[key] = true;
+      }
+    }
+  }
+  return out;
+}
+
+function printHelp() {
+  console.log(`CoDot Dashboard CLI
+
+Usage:
+  codot [ui|start]           Start relay & open graphical dashboard window
+  codot serve                Start headless relay daemon (127.0.0.1:${config.port})
+  codot mcp                  Run stdio MCP server (connects to local daemon)
+  codot standby --agent ID   Stream actionable NDJSON continuously; --after SEQ resumes
+  codot pool                 Show six seats, scheduled work and queue
+  codot profile --agent ID --tags tag1,tag2 --max 5
+  codot status               Print current CoDot state and tasks
+  codot toggle on|off        Turn CoDot mode ON or OFF
+  codot assign --objective ... --to worker-2 [--paths src/a.js]
+  codot report --task TASK-001 --type RESULT --from worker-2 --evidence "..."
+  codot review --task TASK-001 --verdict PASS|REWORK [--from commander]
+  codot next [--after-seq N] [--wait] [--task TASK-001] [--types RESULT,REVIEW]
+  codot heartbeat --agent worker-2 --scope other|codot|idle|blocked --activity "..." [--project name]
+  codot charter [status|inject|sync-agents]
+  codot update [check|apply] [--repo owner/repo]
+  codot usage                Show local Codex token usage & rate limits
+  codot mcp-install          Auto-configure [mcp_servers.codot] in ~/.codex/config.toml
+  codot mcp-status           Check whether Codex MCP config is present
+  codot reviewers [1|2|3|rebalance]  Adjust dynamic reviewer pool and rebalance queue
+  codot doctor               Check local environment & daemon health
+`);
+}

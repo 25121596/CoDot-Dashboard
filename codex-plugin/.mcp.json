@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "codot": {
+      "command": "node",
+      "args": ["<CODOT_ROOT>/src/cli.mjs", "mcp"]
+    }
+  }
+}

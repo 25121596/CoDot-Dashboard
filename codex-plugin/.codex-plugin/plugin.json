@@ -1,0 +1,31 @@
+{
+  "name": "codot",
+  "version": "0.2.0",
+  "description": "Local relay & graphical dashboard tools for CoDot multi-agent workflows (replaces Gmail/Dotmail).",
+  "author": {
+    "name": "CoDot Contributors"
+  },
+  "license": "MIT",
+  "mcpServers": "./.mcp.json",
+  "skills": "./skills/",
+  "interface": {
+    "displayName": "CoDot",
+    "shortDescription": "Local relay & live dashboard for CoDot",
+    "longDescription": "Connects Codex to the local CoDot Dashboard relay over MCP with zero polling (codot_wait_event), ON/OFF toggle control, task dispatch, independent review checks, and cancel broadcasts.",
+    "developerName": "CoDot Contributors",
+    "category": "Productivity",
+    "capabilities": [
+      "Interactive",
+      "Read",
+      "Write"
+    ],
+    "composerIcon": "./assets/codot.svg",
+    "logo": "./assets/codot.svg",
+    "brandColor": "#3FB950",
+    "defaultPrompt": [
+      "Check CoDot status and show active tasks",
+      "Turn ON CoDot mode and dispatch a task to worker-2",
+      "Wait for the next RESULT or REVIEW event on CoDot"
+    ]
+  }
+}
