@@ -1,14 +1,14 @@
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import { APP_ROOT } from './charter.mjs';
 import { ensureDir } from './config.mjs';
+import { resolveCodexHome } from './platform.mjs';
 
 const BLOCK_START = '# CODOT:MCP:START';
 const BLOCK_END = '# CODOT:MCP:END';
 
 export function defaultCodexConfigPath() {
-  return path.join(os.homedir(), '.codex', 'config.toml');
+  return path.join(resolveCodexHome(), 'config.toml');
 }
 
 export function getCodexMcpStatus(config, configPath = defaultCodexConfigPath()) {
@@ -32,10 +32,12 @@ export function getCodexMcpStatus(config, configPath = defaultCodexConfigPath())
   };
 }
 
-export function installCodexMcp(config, { configPath = defaultCodexConfigPath(), appRoot = APP_ROOT, overwriteExisting = false } = {}) {
+export function installCodexMcp(config, { configPath = defaultCodexConfigPath(), appRoot = APP_ROOT, overwriteExisting = false, nodeCommand = process.env.CODOT_NODE_BIN || 'node' } = {}) {
   const resolved = path.resolve(configPath);
-  const cliPath = path.join(appRoot, 'src', 'cli.mjs').replace(/\\/g, '/');
-  const dataDir = String(config.dataDir).replace(/\\/g, '/');
+  const escToml = (v) => String(v).replace(/\\/g, '/').replace(/"/g, '\\"');
+  const cliPath = escToml(path.join(appRoot, 'src', 'cli.mjs'));
+  const dataDir = escToml(config.dataDir);
+  const nodeBin = escToml(nodeCommand);
 
   const existing = fs.existsSync(resolved) ? fs.readFileSync(resolved, 'utf8') : '';
   const hasManaged = existing.includes(BLOCK_START) && existing.includes(BLOCK_END);
@@ -53,7 +55,7 @@ export function installCodexMcp(config, { configPath = defaultCodexConfigPath(),
   const block = [
     BLOCK_START,
     '[mcp_servers.codot]',
-    'command = "node"',
+    `command = "${nodeBin}"`,
     `args = ["${cliPath}", "mcp"]`,
     '',
     '[mcp_servers.codot.env]',

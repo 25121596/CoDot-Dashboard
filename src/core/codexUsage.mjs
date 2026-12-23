@@ -1,12 +1,12 @@
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
+import { resolveCodexHome } from './platform.mjs';
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 const CHUNK_SIZE = 2 * 1024 * 1024; // 2 MB streaming chunks for large rollout files
 
 export function defaultCodexSessionsDir() {
-  return path.join(os.homedir(), '.codex', 'sessions');
+  return path.join(resolveCodexHome(), 'sessions');
 }
 
 function emptyTotals() {

@@ -1,9 +1,9 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { ensureDir, sanitizeAgentId } from './config.mjs';
+import { resolveCodexHome } from './platform.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 export const APP_ROOT = path.resolve(__dirname, '../..');
@@ -187,7 +187,7 @@ export function syncSpoolCharter(config, codotEnabled, textOverride = null, meta
 }
 
 export function defaultCodexAgentsPath() {
-  return path.join(os.homedir(), '.codex', 'AGENTS.md');
+  return path.join(resolveCodexHome(), 'AGENTS.md');
 }
 
 export function detectPersonalCharterConflict(targetPath = defaultCodexAgentsPath()) {
