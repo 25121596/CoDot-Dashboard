@@ -74,10 +74,13 @@ export class CodotService extends EventEmitter {
       try {
         const usage = this.getCodexUsage({ force: true });
         const sig = [
+          usage.today_key || '',
           usage.all_time?.total_tokens || 0,
           usage.today?.total_tokens || 0,
           usage.rate_limits?.primary?.used_percent ?? '',
+          usage.rate_limits?.primary?.expired ? '1' : '0',
           usage.rate_limits?.secondary?.used_percent ?? '',
+          usage.rate_limits?.secondary?.expired ? '1' : '0',
           usage.codot_on_delta_tokens ?? '',
         ].join('|');
         if (sig !== this._lastUsageSignature) {

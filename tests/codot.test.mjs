@@ -412,6 +412,79 @@ test('CodexUsageScanner parses token_usage_record incrementally, deduplicates re
     const s2 = scanner.getSummary({ force: true });
     assert.equal(s2.today.total_tokens, 1800);
     assert.equal(s2.today.calls, 2);
+
+    // Exact 7 calendar days ending at today_key, matching last_7d
+    assert.equal(s2.by_day.length, 7);
+    assert.equal(s2.by_day[6].day, s2.today_key);
+    assert.equal(s2.by_day.reduce((acc, d) => acc + d.total_tokens, 0), s2.last_7d.total_tokens);
+  } finally {
+    env.store.close();
+    fs.rmSync(env.dir, { recursive: true, force: true });
+  }
+});
+
+test('CodexUsageScanner resets expired rate-limit windows and rescans files with frozen mtimeMs', () => {
+  const env = makeTempEnv();
+  const now = new Date();
+  const dayDir = path.join(
+    env.dir,
+    'sessions',
+    String(now.getFullYear()),
+    String(now.getMonth() + 1).padStart(2, '0'),
+    String(now.getDate()).padStart(2, '0')
+  );
+  fs.mkdirSync(dayDir, { recursive: true });
+  const rollout = path.join(dayDir, 'rollout-frozen.jsonl');
+  const todayIso = now.toISOString();
+  const pastReset = Math.floor(Date.now() / 1000) - 3600;
+  const futureReset = Math.floor(Date.now() / 1000) + 86400;
+
+  fs.writeFileSync(
+    rollout,
+    JSON.stringify({
+      timestamp: todayIso,
+      type: 'event_msg',
+      payload: {
+        type: 'token_count',
+        info: { model_context_window: 258400, total_token_usage: { input_tokens: 100, output_tokens: 50, total_tokens: 150 } },
+        rate_limits: {
+          plan_type: 'plus',
+          primary: { used_percent: 98, window_minutes: 300, resets_at: pastReset },
+          secondary: { used_percent: 47, window_minutes: 10080, resets_at: futureReset },
+        },
+      },
+    }) + '\n',
+    'utf8'
+  );
+  const frozenTime = new Date(Date.now() - 45 * 24 * 60 * 60 * 1000);
+  fs.utimesSync(rollout, frozenTime, frozenTime);
+
+  try {
+    const scanner = new CodexUsageScanner(env.config, { sessionsDir: path.join(env.dir, 'sessions') });
+    const s1 = scanner.getSummary({ force: true });
+    assert.equal(s1.today.total_tokens, 150);
+    assert.equal(s1.rate_limits.primary.expired, true);
+    assert.equal(s1.rate_limits.primary.used_percent, 0);
+    assert.equal(s1.rate_limits.primary.last_reported_used_percent, 98);
+    assert.equal(s1.rate_limits.secondary.expired, false);
+    assert.equal(s1.rate_limits.secondary.used_percent, 47);
+
+    // Append while keeping mtimeMs frozen — scanner must still pick up the new bytes.
+    fs.appendFileSync(
+      rollout,
+      JSON.stringify({
+        timestamp: todayIso,
+        type: 'event_msg',
+        payload: {
+          type: 'token_count',
+          info: { model_context_window: 258400, total_token_usage: { input_tokens: 300, output_tokens: 100, total_tokens: 400 } },
+        },
+      }) + '\n',
+      'utf8'
+    );
+    fs.utimesSync(rollout, frozenTime, frozenTime);
+    const s2 = scanner.getSummary({ force: true });
+    assert.equal(s2.today.total_tokens, 400);
   } finally {
     env.store.close();
     fs.rmSync(env.dir, { recursive: true, force: true });
