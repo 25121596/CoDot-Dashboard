@@ -389,3 +389,151 @@ scenario('named locks are global across projects and released by scoped stop',({
   s.stopAll('stop','ui','art-proj');
   assert.equal(d.getTask('B').status,'ASSIGNED');
 });
+
+const job=(task_id,seat='auto',extra={})=>({task_id,assignees:[seat],objective:'work',allowed_paths:[task_id],...extra});
+const result=(s,task_id,from)=>s.sendMessage({task_id,revision:1,type:'RESULT',from,to:['commander'],
+  payload:{artifacts:[task_id+'.png'],evidence:'checked '+task_id}});
+
+scenario('turbo admits 24 tasks in one transaction and fills freed seats',({s,d})=>{
+  assert.equal(s.getState().speed.mode,'turbo');
+  const tasks=s.createBatch(Array.from({length:24},(_,i)=>job('T'+i)));
+  assert.equal(tasks.filter(t=>t.status==='ASSIGNED').length,6);
+  s.cancelTask('T0');
+  assert.equal(d.getTask('T6').status,'ASSIGNED');
+  assert.equal(s.getState().pool.queue.length,17);
+  assert.throws(()=>s.createBatch([job('x'),job('y','no-seat')]));
+  assert.equal(d.getTask('x'),null);
+  assert.throws(()=>s.createBatch([job('x','auto',{depends_on:['y']}),job('y','auto',{depends_on:['x']})]));
+  assert.equal(d.getTask('y'),null);
+});
+
+scenario('speed selection persists, respects project scope and does not preempt',({s,d,dir,config})=>{
+  s.configureSpeed({mode:'eco'});
+  s.createBatch([job('A'),job('B'),job('C')]);
+  assert.equal(s.createTask(job('D')).task.status,'QUEUED');
+  s.setWorkspace({project_id:'other',workspace_root:dir,make_default:false});
+  s.createTask(job('E','auto',{project_id:'other'}));
+  assert.throws(()=>s.createBatch(['w','x','y','z'].map(id=>job(id))));
+  s.cancelTask('A');
+  assert.equal(d.getTask('D').status,'ASSIGNED');
+  assert.equal(d.getTask('E').status,'QUEUED');
+  s.configureSpeed({mode:'balanced',project_id:'other',priority:40,max:1,min:1});
+  assert.equal(d.getTask('E').status,'ASSIGNED');
+  assert.equal(s.createTask(job('F','auto',{project_id:'other'})).task.status,'QUEUED');
+  assert.throws(()=>s.configureSpeed({project_id:'art-proj',min:6}));
+  const copy=new CodotStore(config.dbPath,config);
+  try {assert.equal(copy.speed().mode,'balanced');} finally {copy.close();}
+  s.configureSpeed({mode:'eco'});
+  assert.equal(d.getTask('E').status,'ASSIGNED');
+});
+
+scenario('batch jointly matches specialist and executes a single build before shared evidence review',({s,d})=>{
+  s.createBatch([job('A','auto',{title:'python',priority:30}),job('B','auto',{required_tags:['python']}),
+    job('Z','worker-6',{integrates:['A','B'],resource_locks:['gpu']})]);
+  assert.equal(d.getTask('B').assignees[0],'worker-2');
+  result(s,'A',d.getTask('A').assignees[0]);
+  assert.equal(d.getTask('Z').status,'QUEUED');
+  result(s,'B','worker-2');
+  assert.equal(d.listMessages({type:'REVIEW_REQUEST'}).length,0);
+  const builds=d.listMessages({type:'ASSIGN',taskId:'Z'});
+  assert.equal(builds.length,1);
+  assert.deepEqual(builds[0].payload.shared_inputs.map(i=>i.artifacts[0]),['A.png','B.png']);
+  result(s,'Z','worker-6');
+  const head=d.listMessages({type:'REVIEW_REQUEST'})[0];
+  assert.equal(head.payload.bundle.length,3);
+  const ids=['A','B','Z'],from=head.to[0];
+  for (const id of ids) {
+    assert.equal(d.getTask(id).reviewer_id,from);
+    assert.ok(!d.getTask(id).assignees.includes(from));
+  }
+  const reviews=ids.map(task_id=>({task_id,revision:1,verdict:'PASS'}));
+  assert.ok(s.reviewBatch({from,reviews}).every(r=>r.status==='PENDING_FINAL'));
+  assert.ok(s.reviewBatch({from:'commander',reviews}).every(r=>r.status==='DONE'));
+});
+
+scenario('claim survives a fresh earlier task and rejects stale release',({s,d,create,send})=>{
+  s.setMaxReviewers(1);
+  create('A'); create('B','worker-3');
+  result(s,'B','worker-3');
+  const req=d.listMessages({type:'REVIEW_REQUEST'})[0];
+  const claim={task_id:'B',revision:1,seat:req.to[0],request_seq:req.seq};
+  s.claimReview(claim);
+  send('RESULT');
+  assert.ok(d.isReviewHead(d.getTask('B')));
+  assert.throws(()=>s.claimReview({...claim,request_seq:req.seq-1}));
+  s.setMaxReviewers(3);
+  assert.equal(d.getTask('B').reviewer_id,claim.seat);
+  s.claimReview({...claim,action:'release'});
+  assert.notEqual(d.getTask('B').reviewer_id,claim.seat);
+  assert.throws(()=>s.claimReview(claim));
+});
+
+scenario('expired claims reroute and stale verdicts are rejected',({s,d,create,send})=>{
+  create('A');send('RESULT');
+  const req=d.listMessages({type:'REVIEW_REQUEST'})[0];
+  s.claimReview({task_id:'A',revision:1,seat:req.to[0],request_seq:req.seq});
+  d.db.exec('UPDATE review_claims SET expires=1');
+  s.routeReviews();
+  assert.notEqual(d.getTask('A').reviewer_id,req.to[0]);
+  assert.throws(()=>s.submitReview('A',{from:req.to[0],verdict:'PASS'}));
+  assert.ok(s.reviewBatch({from:'commander',reviews:[{task_id:'A',revision:1,verdict:'PASS'}]})[0].error);
+});
+
+scenario('cross project floor overrides priority only while ready',({s,d,dir})=>{
+  s.setWorkspace({project_id:'other',workspace_root:dir,make_default:false});
+  s.configureSpeed({project_id:'other',min:1,max:2});
+  s.createBatch([job('A','worker-2',{priority:100}),job('B','worker-2',{project_id:'other'})]);
+  assert.equal(d.getTask('B').status,'ASSIGNED');
+  assert.equal(d.getTask('A').status,'QUEUED');
+  s.cancelTask('B');
+  assert.equal(d.getTask('A').status,'ASSIGNED');
+});
+
+scenario('integration rejects conflicting input locks and outputs atomically',({s,d})=>{
+  for (const opts of [{allowed_paths:['A']},{resource_locks:['gpu']}]){
+    assert.throws(()=>s.createBatch([job('A','auto',{resource_locks:['GPU']}),job('Z','auto',{integrates:['A'],...opts})]));
+    assert.equal(d.getTask('A'),null);
+  }
+});
+
+scenario('cancelled component releases siblings and blocked rework binds the new revision',({s,d,send})=>{
+  s.createBatch([job('A'),job('B'),job('Z','auto',{integrates:['A','B']})].map(t=>
+    t.task_id==='A'?job('A','worker-2'):t));
+  result(s,'B',d.getTask('B').assignees[0]);
+  send('BLOCKED');
+  s.submitReview('A',{verdict:'REWORK'});
+  send('RESULT',{},2);
+  assert.equal(d.listMessages({taskId:'Z',type:'ASSIGN'})[0].payload.shared_inputs[0].revision,2);
+  s.createBatch([job('D'),job('E'),job('Z2','auto',{integrates:['D','E']})]);
+  result(s,'D',d.getTask('D').assignees[0]);
+  s.cancelTask('E');
+  assert.equal(d.getTask('Z2').status,'CANCELLED');
+  assert.notEqual(d.getTask('D').reviewer_id,'waiting');
+});
+
+scenario('MCP stdio reaches isolated batch, claim and review HTTP routes',async({s,d,config,send})=>{
+  const {createCodotServer}=await import('../src/adapters/server.mjs');
+  const {spawn}=await import('node:child_process');
+  const {createInterface}=await import('node:readline');
+  const {fileURLToPath}=await import('node:url');
+  const server=createCodotServer(config,s);
+  await new Promise(r=>server.listen(0,'127.0.0.1',r));
+  const processChild=spawn(process.execPath,[fileURLToPath(new URL('../src/cli.mjs',import.meta.url)),'mcp',
+    '--data-dir',config.dataDir,'--port',String(server.address().port)],{windowsHide:true});
+  const lines=createInterface({input:processChild.stdout})[Symbol.asyncIterator]();
+  const call=async(name,args)=>{
+    processChild.stdin.write(JSON.stringify({id:1,method:'tools/call',params:{name,arguments:args}})+'\n');
+    const {result}=JSON.parse((await lines.next()).value);
+    assert.ok(!result.isError,result.content[0].text);
+    return JSON.parse(result.content[0].text);
+  };
+  try {
+    assert.equal((await call('codot_speed',{mode:'turbo'})).batch,24);
+    await call('codot_create_batch',{tasks:[job('A','worker-2')]});
+    send('RESULT');
+    const req=d.listMessages({type:'REVIEW_REQUEST'})[0];
+    await call('codot_review_claim',{seat:req.to[0],request_seq:req.seq,task_id:'A',revision:1});
+    const reviews=[{task_id:'A',revision:1,verdict:'PASS'}];
+    assert.equal((await call('codot_review_batch',{from:req.to[0],reviews}))[0].status,'PENDING_FINAL');
+  } finally { processChild.stdin.end();server.closeAllConnections();server.close(); }
+});

@@ -17,3 +17,8 @@ When working in **CoDot** mode:
 5. Report agent activity via `codot_report_activity` whenever a sub-agent starts or finishes **other non-CoDot work** (set `scope: "OTHER"` and a clear short `activity` summary), so the dashboard accurately reflects busy seats.
 6. Keep all source code, raw data, and artifacts inside the shared local workspace — send only paths, summaries, and verifiable evidence through CoDot messages.
 7. When asked to stop, call `codot_cancel_task` (or have the user click Emergency Stop in CoDot Dashboard).
+
+
+## Pipeline scheduling
+
+Check speed in codot_status. Prefer codot_create_batch for independent authorized work, up to 24 new task IDs in turbo, 12 in balanced and 3 in eco. Set project_id explicitly for concurrent projects. Use integrates on a separate build task with distinct outputs and locks to collect independent sibling results. Ordinary depends_on waits for DONE. Claim the latest REVIEW_REQUEST with codot_review_claim using request_seq from standby next_seq. Renew before ten minutes or release. Submit codot_review_batch in queue order with separate revisions, evidence and verdicts. Check each response for errors. Keep commander approval separate.

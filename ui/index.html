@@ -47,15 +47,29 @@
     </header>
 
     <section class="projects" aria-label="项目管理">
+      <select id="speed" aria-label="全局调度模式" title="全局调度模式">
+        <option value="turbo">极速 · 6 席</option><option value="balanced">均衡 · 6 席</option><option value="eco">节能 · 3 席</option>
+      </select>
       <label for="project-select">项目视图</label>
       <select id="project-select"><option value="">全部项目</option></select>
       <span id="project-progress"></span>
       <span id="project-path" class="muted small"></span>
       <button class="btn btn-sm" id="project-add">＋ 新建项目</button>
-      <button class="btn btn-sm" id="project-default">设为默认</button>
+      <button class="btn btn-sm" id="limits-open">项目配额</button>
+      <button class="btn btn-sm" id="project-default" >设为默认</button>
       <button class="btn btn-sm btn-danger" id="project-stop">本项目停工</button>
     </section>
-    <div id="paused-banner"  class="banner banner-warn hidden">
+    <dialog id="limits-dialog">
+      <form id="limits-form">
+        <strong id="limits-title"></strong>
+        <label>优先级（0–100）<input type="number" min="0" max="100" required id="limits-priority"></label>
+        <label>优先保障执行席（0–6）<input type="number" min="0" max="6" required id="limits-min"></label>
+        <label>最多执行席（1–6）<input type="number" min="1" max="6" required id="limits-max"></label>
+        <span class="muted small">空闲名额可借用，正在执行的任务不会被抢占。</span>
+        <div><button type="button" class="btn" id="limits-close">取消</button> <button class="btn btn-primary">保存</button></div>
+      </form>
+    </dialog>
+    <div id="paused-banner"   class="banner banner-warn hidden">
       CoDot 模式当前已关闭（<strong>OFF</strong>）：已暂停新任务派工，仅保留状态监测与 <code>CANCEL</code> 终止信号。
     </div>
 

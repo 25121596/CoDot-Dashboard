@@ -242,6 +242,14 @@ async function handleApi(req, res, url, pathname, config, service, sseClients) {
     return sendJson(res, 200, result);
   }
 
+  if (req.method === 'POST' && ['/api/speed','/api/batch','/api/review-claim','/api/review-batch'].includes(pathname)) {
+    const body=await readJsonBody(req);
+    if (pathname==='/api/speed') return sendJson(res,200,service.configureSpeed(body));
+    if (pathname==='/api/review-claim') return sendJson(res,200,service.claimReview(body));
+    if (pathname==='/api/review-batch') return sendJson(res,200,service.reviewBatch(body));
+    return sendJson(res,201,service.createBatch(body.tasks,body.source||'api'));
+  }
+
   if (pathname === '/api/pool' && req.method === 'GET') {
     return sendJson(res,200,service.pool.snapshot());
   }

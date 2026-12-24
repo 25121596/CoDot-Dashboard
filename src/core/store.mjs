@@ -115,6 +115,9 @@ export class CodotStore {
       CREATE INDEX IF NOT EXISTS idx_messages_task ON messages (task_id, seq);
       CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks (status, updated_at);
     `);
+    this.db.exec(`CREATE TABLE IF NOT EXISTS review_claims (
+      task_id TEXT PRIMARY KEY, revision INTEGER, seat TEXT, expires INTEGER, released INTEGER
+    )`);
     this.ensureSchemaColumns();
   }
 
@@ -232,7 +235,7 @@ export class CodotStore {
       return String(a.slot).localeCompare(String(b.slot), undefined, { numeric: true });
     });
 
-    return eligible.slice(0, Math.min(3, Math.max(1, maxReviewers)));
+    return eligible.slice(0, Math.min(6, Math.max(1, maxReviewers)));
   }
 
   participants(task) {
@@ -242,9 +245,43 @@ export class CodotStore {
     return [task.author_id,...task.assignees,...rows.map(r=>r.id)].filter(Boolean);
   }
 
+  speed() {
+    const mode = this.getMeta('speed','turbo');
+    const [parallel,batch] = {eco:[3,3],balanced:[6,12],turbo:[6,24]}[mode];
+    return { mode, parallel, batch, projects:JSON.parse(this.getMeta('project_limits','{}')) };
+  }
+
+  reviewGroups() {
+    const groups = new Map();
+    // Each integration records the exact input revisions. Never reuse evidence for a later revision.
+    for (const row of this.db.prepare(`SELECT p.request,t.task_id FROM pool_jobs p JOIN tasks t
+        ON p.task_id=t.task_id AND p.revision=t.revision
+        WHERE json_type(p.request,'$.payload.integrates')='array' AND t.status!='CANCELLED'`).all()) {
+      const inputs = JSON.parse(row.request).payload.integrates;
+      if (!inputs.length) continue;
+      const build = this.getTask(row.task_id);
+      const tasks = inputs.map(i=>this.getTask(i.task_id)).filter((t,i)=>t?.revision===inputs[i].revision);
+      if (build.status==='QUEUED' && (tasks.length!==inputs.length || tasks.some(t=>t.status==='CANCELLED'))) continue;
+      const group = {build, tasks, ready:['PENDING_REVIEW','PENDING_FINAL','DONE'].includes(build.status)};
+      for (const t of [...tasks,build]) groups.set(t.task_id,group);
+    }
+    return groups;
+  }
+
+  reviewExclusions(task,group) {
+    const own=this.participants(task);
+    if (!group) return own;
+    const combined=[...group.tasks,group.build].flatMap(t=>this.participants(t));
+    // If all six seats contributed, split the reviews while excluding each item's contributors.
+    const independent=this.listAgents().some(a=>['worker','reviewer'].includes(a.role)&&!combined.includes(a.id));
+    return independent ? combined : own;
+  }
+
   isReviewHead(task) {
-    return this.db.prepare("SELECT task_id FROM tasks WHERE status='PENDING_REVIEW' AND reviewer_id=? ORDER BY created_at,task_id LIMIT 1")
-      .get(task.reviewer_id)?.task_id===task.task_id;
+    return this.db.prepare(`SELECT t.task_id FROM tasks t LEFT JOIN review_claims c
+      ON c.task_id=t.task_id AND c.revision=t.revision AND c.seat=t.reviewer_id AND c.released=0 AND c.expires>?
+      WHERE t.status='PENDING_REVIEW' AND t.reviewer_id=? ORDER BY c.expires IS NULL,t.created_at,t.task_id LIMIT 1`)
+      .get(Date.now(),task.reviewer_id)?.task_id===task.task_id;
   }
 
   pickBestReviewer(task, extraExclude = []) {
@@ -270,7 +307,10 @@ export class CodotStore {
   }
 
   rebalanceReviews() {
-    const maxReviewers = this.getMaxReviewers();
+    const cap = this.speed().parallel;
+    const executing = this.db.prepare(`SELECT count(DISTINCT j.value) n FROM tasks t,json_each(t.assignees_json) j
+      WHERE t.status IN ('ASSIGNED','RUNNING','REWORK')`).get().n;
+    const maxReviewers = Math.min(this.getMaxReviewers(),Math.max(0,cap-executing));
     const pending = this.db
       .prepare("SELECT * FROM tasks WHERE status = 'PENDING_REVIEW' ORDER BY created_at ASC, task_id ASC")
       .all()
@@ -279,21 +319,35 @@ export class CodotStore {
     const loads = new Map();
     const moves = [];
 
+    const groups = this.reviewGroups();
+    const claims = new Map(this.db.prepare('SELECT * FROM review_claims').all().map(c=>[c.task_id,c]));
+    const now = Date.now();
+    const claim = t => {
+      const c = claims.get(t.task_id);
+      return c?.revision === t.revision && (c.seat === t.reviewer_id ||
+        (t.reviewer_id==='waiting' && c.expires+60000>now)) ? c : null;
+    };
+    const locked = t => t.reviewer_id!=='waiting' && claim(t)?.expires > now && !claim(t).released;
+    pending.sort((a,b)=>Number(locked(b))-Number(locked(a)));
+    const owners = new Map();
     for (const task of pending) {
-      const excludeIds = this.participants(task);
-      const pool = this.selectReviewerPool({ maxReviewers:3, excludeIds })
-        .filter(a=>loads.size<maxReviewers || loads.has(a.id));
-
-      const sorted = [...pool].sort((a, b) => {
-        const la = loads.get(a.id) || 0;
-        const lb = loads.get(b.id) || 0;
-        if (la !== lb) return la - lb;
-        if (a.role === 'reviewer' && b.role !== 'reviewer') return -1;
-        if (b.role === 'reviewer' && a.role !== 'reviewer') return 1;
-        return String(a.slot).localeCompare(String(b.slot), undefined, { numeric: true });
-      });
-
-      const chosen = sorted[0]?.id || 'waiting';
+      const group = groups.get(task.task_id);
+      const excludeIds = this.reviewExclusions(task,group);
+      const all = this.selectReviewerPool({maxReviewers:6,excludeIds});
+      const c = claim(task);
+      const unavailable = c && (c.released || c.expires<=now);
+      const pool = all.filter(a => (!unavailable || a.id!==c.seat) &&
+        (loads.size<maxReviewers || loads.has(a.id) || (locked(task) && a.id===c.seat)));
+      const rank = a => {
+        if (locked(task) && a.id===task.reviewer_id) return -100;
+        if (owners.get(group)===a.id) return -50;
+        return (loads.get(a.id)||0)*10 + (a.id===task.reviewer_id ? 0 : 1);
+      };
+      pool.sort((a,b)=>rank(a)-rank(b));
+      const chosen = group && !group.ready ? 'waiting' : pool[0]?.id || 'waiting';
+      if (group && chosen!=='waiting') owners.set(group,chosen);
+      if (chosen!==task.reviewer_id && c && !unavailable)
+        this.db.prepare('DELETE FROM review_claims WHERE task_id=?').run(task.task_id);
       if(chosen!=='waiting') loads.set(chosen, (loads.get(chosen) || 0) + 1);
 
       if (chosen !== task.reviewer_id) {

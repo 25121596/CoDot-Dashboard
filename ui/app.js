@@ -212,6 +212,8 @@ function render() {
   $('project-path').textContent = selected?.workspace_root || '全部项目共享六席';
   $('project-path').title = $('project-path').textContent;
   $('project-default').hidden = !selected || selected.project_id === state.project_id;
+  $('speed').value=state.speed?.mode||'turbo';
+  $('limits-open').hidden=!selected;
   $('project-stop').hidden = !selected;
   $('project-stop').disabled = !selected?.active;
   $('workspace-pill').textContent = `默认 · ${state.project_id} · ${state.workspace_root}`;
@@ -735,6 +737,28 @@ function editProject(project) {
 }
 $('btn-connect').onclick = () => editProject(state.projects.find(p=>p.project_id===state.selected_project) || state);
 $('workspace-pill').onclick = () => editProject(state);
+async function updateSpeed(settings) {
+  try {
+    await api('POST','/api/speed',settings);
+    $('limits-dialog').close();
+  } catch (e) { toast(e.message); }
+  await refreshQuietly();
+}
+$('speed').onchange=e=>updateSpeed({mode:e.target.value});
+$('limits-open').onclick=()=>{
+  const id=state.selected_project;
+  $('limits-title').textContent=id+' · 执行席配额';
+  $('limits-form').dataset.project=id;
+  const limits=state.speed.projects[id]||{priority:0,min:0,max:6};
+  for (const key of ['priority','min','max']) $('limits-'+key).value=limits[key];
+  $('limits-dialog').showModal();
+};
+$('limits-close').onclick=()=>$('limits-dialog').close();
+$('limits-form').onsubmit=e=>{
+  e.preventDefault();
+  updateSpeed({project_id:e.target.dataset.project,priority:+$('limits-priority').value,
+    min:+$('limits-min').value,max:+$('limits-max').value});
+};
 $('project-add').onclick = () => editProject(null);
 $('project-select').onchange = e => selectProject(e.target.value);
 $('project-default').onclick = async () => {

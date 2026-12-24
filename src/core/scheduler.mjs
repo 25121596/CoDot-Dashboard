@@ -145,13 +145,26 @@ export class Pool {
       payload: { ...original.payload, supersedes: task.revision, rework_notes: notes,
         base_objective: original.payload.base_objective || task.objective,
         objective: [original.payload.base_objective || task.objective, notes].filter(Boolean).join('\n') },
-    });
+    },true);
   }
 
-  queue(m) {
+  queue(m,rework=false) {
     const p = m.payload;
     const id = m.task_id;
     const old = this.store.getTask(id);
+    if (old) {
+      const group=this.store.reviewGroups().get(id);
+      if (group && group.build.task_id!==id && ['ASSIGNED','RUNNING'].includes(group.build.status))
+        throw new Error('Stop the active integration before changing its inputs');
+      if (group && group.build.task_id!==id && group.build.status==='QUEUED') {
+        // A blocked input may be repaired in place, retaining all scheduling constraints.
+        if (!rework) throw new Error('Cancel the queued integration before replacing an input');
+        const row=this.db.prepare('SELECT request FROM pool_jobs WHERE task_id=?').get(group.build.task_id);
+        const req=JSON.parse(row.request);
+        req.payload.integrates.find(i=>i.task_id===id).revision=m.revision;
+        this.db.prepare('UPDATE pool_jobs SET request=? WHERE task_id=?').run(JSON.stringify(req),group.build.task_id);
+      }
+    }
     if (this.db.prepare('SELECT 1 FROM messages WHERE message_id=?').get(m.message_id)) throw new Error('Duplicate message ID');
     if (old && (m.project_id !== old.project_id || path.resolve(old.workspace_root) !== path.resolve(m.workspace_root))) {
       throw new Error('Task ID belongs to another workspace');
@@ -163,12 +176,32 @@ export class Pool {
     if (m.revision < 1 || !Number.isSafeInteger(m.revision)) throw new Error('Invalid revision');
     if (m.to.includes('auto') && m.to.length > 1) throw new Error('Use either auto or explicit seats');
     if (m.to.includes('auto')) m.to = [];
-    const seatIds = this.seats([]).map((a) => a.id);
+    const seatIds = this.store.listAgents().filter(a=>['worker','reviewer'].includes(a.role)).map(a=>a.id);
     if (m.to.some((sid) => !seatIds.includes(sid))) throw new Error('Unknown execution seat');
     if (p.preferred_seat && !seatIds.includes(String(p.preferred_seat).trim())) {
       throw new Error('Unknown preferred seat');
     }
 
+    if (p.integrates?.length) {
+      const siblings=[];
+      const groups = this.store.reviewGroups();
+      p.integrates = p.integrates.map(input => {
+        const t = this.store.getTask(input.task_id);
+        if (!t || t.project_id !== m.project_id || t.revision !== input.revision ||
+            !['QUEUED','ASSIGNED','RUNNING','PENDING_REVIEW','PENDING_FINAL','DONE'].includes(t.status) ||
+            (groups.has(t.task_id) && groups.get(t.task_id).build.task_id!==id))
+          throw new Error('Integration requires distinct current inputs in this project');
+        if (scope(t).some(x=>scope({...p,workspace_root:m.workspace_root}).some(y=>pathsOverlap(x,y))))
+          throw new Error('Use a separate integration output directory');
+        if (siblings.some(other=>scope(other).some(x=>scope(t).some(y=>pathsOverlap(x,y)))))
+          throw new Error('Integration inputs need disjoint outputs');
+        siblings.push(t);
+        const job = this.db.prepare('SELECT request FROM pool_jobs WHERE task_id=?').get(t.task_id);
+        if (job && JSON.parse(job.request).payload.resource_locks.some(l=>list(p.resource_locks).map(x=>x.toLowerCase()).includes(l)))
+          throw new Error('Shared build lock belongs on the integration job');
+        return {task_id:t.task_id,revision:t.revision};
+      });
+    }
     p.priority = clamp(p.priority, 0, 0, 100);
     p.difficulty = clamp(p.difficulty, 3, 1, 5);
     p.required_tags = list(p.required_tags);
@@ -192,6 +225,7 @@ export class Pool {
       }
     };
     p.depends_on.forEach(visit);
+    for (const input of p.integrates||[]) visit(input.task_id);
     if (old) {
       this.db.prepare("UPDATE agents SET status='IDLE',activity_scope='IDLE',current_task_id=NULL,activity_label='',activity_project=NULL WHERE current_task_id=? AND activity_scope!='OTHER'").run(id);
     }
@@ -220,7 +254,7 @@ export class Pool {
         const { to, payload: p } = JSON.parse(request);
         return {
           ...j,
-          pinned: to,
+          pinned: to, integrates:p.integrates||[],
           preferred_seat: p.preferred_seat || null,
           pin_timeout_min: p.pin_timeout_min || 0,
           priority: p.priority,
@@ -277,6 +311,15 @@ export class Pool {
       }
     }
 
+    const policy = this.store.speed();
+    const primary = this.store.getWorkspace().project_id;
+    const limits = id => Object.hasOwn(policy.projects,id) ? policy.projects[id] : {min:0,max:6,priority:0};
+    const used = new Map();
+    let count = new Set(tasks.filter(t=>t.status==='PENDING_REVIEW' && t.reviewer_id!=='waiting').map(t=>t.reviewer_id)).size;
+    for (const t of tasks.filter(t=>active.has(t.status))) {
+      count += t.assignees.length;
+      used.set(t.project_id,(used.get(t.project_id)||0)+t.assignees.length);
+    }
     const ready = rows.map((row) => {
       const m = JSON.parse(row.request);
       const p = m.payload;
@@ -296,7 +339,8 @@ export class Pool {
         m,
         p,
         resLocks,
-        score: (p.priority || 0) + supportBoost + evidenceBoost + waitMin,
+        score: (p.priority || 0) + limits(m.project_id).priority +
+          (policy.mode==='balanced' && m.project_id===primary ? 100 : 0) + supportBoost + evidenceBoost + waitMin,
       };
     }).sort((a, b) => b.score - a.score);
 
@@ -304,10 +348,26 @@ export class Pool {
     // specialist can move an earlier flexible job without displacing it.
     const bit = a => 1 << seats.indexOf(a);
     let plans = new Map([[0, { cost: 0, jobs: [] }]]);
-    for (const { m, p, resLocks, row, score } of ready) {
+    // Soft reservations apply only while a project has runnable work.
+    while (ready.length) {
+      const index = ready.findIndex(({m})=>(used.get(m.project_id)||0)<limits(m.project_id).min);
+      const {m,p,resLocks,row,score} = ready.splice(Math.max(0,index),1)[0];
       const task = byId.get(m.task_id);
       const setReason = (text) => this.db.prepare('UPDATE pool_jobs SET reason=? WHERE task_id=? AND reason<>?').run(text, m.task_id, text);
 
+      const seatCount = m.to.length || 1;
+      const occupied = used.get(m.project_id)||0;
+      if (policy.mode==='eco' && m.project_id!==primary) { setReason('节能模式仅运行默认项目'); continue; }
+      if (count+seatCount>policy.parallel || occupied+seatCount>limits(m.project_id).max) {
+        setReason('等待并发名额'); continue;
+      }
+      if (p.integrates?.length) {
+        const sources = p.integrates.map(i=>byId.get(i.task_id));
+        if (sources.some((t,i)=>t?.revision!==p.integrates[i].revision || !['PENDING_REVIEW','PENDING_FINAL','DONE'].includes(t.status))) {
+          setReason('等待联合集成输入或更新修订'); continue;
+        }
+        p.shared_inputs = sources.map(({task_id,revision,artifacts,evidence})=>({task_id,revision,artifacts,evidence}));
+      }
       const dep = (p.depends_on || []).find((id) => byId.get(id)?.status !== 'DONE');
       if (dep) {
         setReason(byId.has(dep) ? '等待依赖 ' + dep : '依赖任务不存在 ' + dep);
@@ -380,6 +440,8 @@ export class Pool {
         continue;
       }
       plans = next;
+      count+=seatCount;
+      used.set(m.project_id,occupied+seatCount);
       resLocks.forEach(l => resourceLockOwners.set(l, m.task_id));
       activeLocks.push(task);
     }

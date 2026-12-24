@@ -103,6 +103,7 @@ const TOOLS = [
       type: 'object',
       properties: {
         task_id: { type: 'string' },
+        revision:{type:'integer'},
         verdict: { type: 'string', enum: ['PASS', 'REWORK', 'ESCALATE'] },
         from: { type: 'string' },
         evidence: { type: 'string' },
@@ -157,6 +158,23 @@ const TOOLS = [
   },
 ];
 
+const taskSchema=TOOLS.find(t=>t.name==='codot_create_task').inputSchema;
+TOOLS.push(
+  {name:'codot_create_batch',description:'Queue up to 24 new tasks together (balanced 12, eco 3). Use integrates on a separate build task to collect sibling results before joint review.',
+   inputSchema:{type:'object',required:['tasks'],properties:{tasks:{type:'array',maxItems:24,items:{
+     type:'object',required:['task_id','objective'],properties:{...taskSchema.properties,integrates:{type:'array',items:{type:'string'}}}
+   }}}}},
+  {name:'codot_speed',description:'Set scheduling mode or project seat reservations, maximum and priority.',
+   inputSchema:{type:'object',properties:{mode:{type:'string',enum:['turbo','balanced','eco']},project_id:{type:'string'},
+     priority:{type:'integer'},min:{type:'integer'},max:{type:'integer'}}}},
+  {name:'codot_review_claim',description:'Claim or renew the current review for ten minutes, or release. request_seq is REVIEW_REQUEST seq (standby next_seq).',
+   inputSchema:{type:'object',required:['task_id','revision','seat','request_seq'],properties:{
+     task_id:{type:'string'},revision:{type:'integer'},seat:{type:'string'},request_seq:{type:'integer'},action:{type:'string',enum:['claim','release']}}}},
+  {name:'codot_review_batch',description:'Submit separate decisions from one reviewer in queue order or commander decisions. Check each result for errors.',
+   inputSchema:{type:'object',required:['from','reviews'],properties:{from:{type:'string'},reviews:{type:'array',items:{
+     ...TOOLS.find(t=>t.name==='codot_submit_review').inputSchema,required:['task_id','revision','verdict']}}}}}
+);
+
 export function runMcpStdio(config) {
   const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
 
@@ -185,7 +203,7 @@ export function runMcpStdio(config) {
           result: {
             protocolVersion: PROTOCOL_VERSION,
             capabilities: { tools: {} },
-            serverInfo: { name: 'codot-dashboard', version: '0.2.4' },
+            serverInfo: { name: 'codot-dashboard', version: '0.2.5' },
           },
         });
       }
@@ -241,6 +259,10 @@ async function apiRequest(config, method, pathname, body) {
 
 async function callTool(config, name, args) {
   switch (name) {
+    case 'codot_create_batch':return apiRequest(config,'POST','/api/batch',{...args,source:'mcp'});
+    case 'codot_speed':return apiRequest(config,'POST','/api/speed',args);
+    case 'codot_review_claim':return apiRequest(config,'POST','/api/review-claim',args);
+    case 'codot_review_batch':return apiRequest(config,'POST','/api/review-batch',args);
     case 'codot_save_project':
       return apiRequest(config,'POST','/api/workspace',{...args,make_default:args.make_default === true});
     case 'codot_status':

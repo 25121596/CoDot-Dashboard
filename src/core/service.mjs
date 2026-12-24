@@ -152,7 +152,7 @@ export class CodotService extends EventEmitter {
       for (const key of ['awaiting_evidence','error_blocked']) pool[key] = pool[key].filter(id => ids.has(id));
     }
     return {
-      ...snap, projects, selected_project: projectId, tasks, pool,
+      ...snap, speed:this.store.speed(), projects, selected_project: projectId, tasks, pool,
       waiting_seats: [...this.waiters.keys()],
       charter,
       agents_md_status: detectPersonalCharterConflict(charter.agents_md_path),
@@ -210,6 +210,7 @@ export class CodotService extends EventEmitter {
             return {paused:true,next_seq:cursor-1};
           }
           if (['DONE','CANCELLED'].includes(t.status)) continue;
+          if (m.type==='REVIEW_REQUEST' && this.store.listMessages({taskId:t.task_id,type:'REVIEW_REQUEST',limit:1})[0]?.seq!==m.seq) continue;
           if (m.type==='REVIEW_REQUEST' && (t.status!=='PENDING_REVIEW'||t.reviewer_id!==seat||!this.store.isReviewHead(t))) continue;
           if (m.type==='REVIEW_RELEASE' && t.reviewer_id===seat) continue;
           if (['ASSIGN','WAKE','ACK_TIMEOUT'].includes(m.type)) {
@@ -219,7 +220,7 @@ export class CodotService extends EventEmitter {
           }
         }
         return {matched:true,next_seq:cursor,project_id:m.project_id,task_id:m.task_id,revision:m.revision,type:m.type,
-          from:m.from,seat:m.payload.seat || seat,status:t.status,reviewer:t.reviewer_id,
+          bundle:m.payload.bundle,from:m.from,seat:m.payload.seat || seat,status:t.status,reviewer:t.reviewer_id,
           summary:String(m.payload.summary||m.payload.title||m.payload.notes||m.payload.reason||m.payload.evidence||'').slice(0,220)};
       }
       return {matched:false,timeout:true,next_seq:cursor};
@@ -267,8 +268,12 @@ export class CodotService extends EventEmitter {
     const row = this.store.db.prepare(`SELECT seq,type,recipients_json FROM messages WHERE task_id=? AND revision=?
       AND type IN ('REVIEW_REQUEST','REVIEW_RELEASE','RESULT') ORDER BY seq DESC LIMIT 1`).get(task.task_id,task.revision);
     if (row?.type === 'REVIEW_REQUEST' && JSON.parse(row.recipients_json).includes(task.reviewer_id)) return;
+    const group = this.store.reviewGroups().get(task.task_id);
+    const bundle = group?.ready ? [group.build,...group.tasks].sort((a,b)=>a.created_at.localeCompare(b.created_at) ||
+      (a.task_id<b.task_id?-1:1)).map(({task_id,revision,artifacts,evidence,acceptance})=>
+      ({task_id,revision,artifacts,evidence,acceptance})) : undefined;
     this.notify(task,'REVIEW_REQUEST',[task.reviewer_id],{
-      reviewer_id:task.reviewer_id, artifacts:task.artifacts, evidence:task.evidence,
+      bundle, reviewer_id:task.reviewer_id, artifacts:task.artifacts, evidence:task.evidence,
       acceptance:task.acceptance, summary:'请核对当前首验归属，独立验收后提交 REVIEW。'
     },row?.seq || 0);
   }
@@ -454,6 +459,8 @@ export class CodotService extends EventEmitter {
     }
 
     const current = this.store.getTask(envelope.task_id);
+    if (envelope.type==='ASSIGN' && envelope.payload.integrates?.length && !this.collecting)
+      throw new CodotError('INVALID_BATCH','Declare integrations inside a batch');
     if (envelope.type==='ASSIGN' && envelope.to.includes('commander'))
       throw new CodotError('INVALID_RECIPIENT','Commander cannot execute.');
     if (current && (envelope.revision < current.revision ||
@@ -463,6 +470,11 @@ export class CodotService extends EventEmitter {
     if (envelope.type === 'REVIEW' && envelope.from !== 'commander' &&
         !this.store.listAgents().some(a => a.id === envelope.from && ['worker','reviewer'].includes(a.role)))
       throw new CodotError('REVIEW_NOT_ASSIGNED','Only an assigned seat may review.',409);
+    if (current && envelope.type==='REVIEW' && envelope.from!=='commander') {
+      const group=this.store.reviewGroups().get(current.task_id);
+      if (group && (!group.ready || this.store.reviewExclusions(current,group).includes(envelope.from)))
+        throw new CodotError('REVIEW_NOT_ASSIGNED','Independent integration review required.',409);
+    }
     if (current && envelope.type === 'REVIEW' && envelope.from !== 'commander' &&
         (current.status !== 'PENDING_REVIEW' || current.reviewer_id !== envelope.from || !this.store.isReviewHead(current))) {
       throw new CodotError('REVIEW_NOT_ASSIGNED', 'Only the current reviewer may submit a pending review.', 409);
@@ -561,6 +573,12 @@ export class CodotService extends EventEmitter {
       this.notify(result.task,'TASK_CLOSED',[...result.task.assignees,result.task.reviewer_id,'relay'],
         {summary:'终审通过，本单结束。'},result.message.seq);
     }
+    if (!this.stopping && envelope.type==='CANCEL') {
+      const orphaned=this.store.db.prepare(`SELECT p.task_id FROM pool_jobs p JOIN tasks t ON t.task_id=p.task_id
+        AND p.revision=t.revision, json_each(p.request,'$.payload.integrates') i
+        WHERE t.status='QUEUED' AND json_extract(i.value,'$.task_id')=?`).all(envelope.task_id);
+      for (const build of orphaned) this.cancelTask(build.task_id,'Integration input cancelled');
+    }
     if (!this.stopping && ['RESULT','CANCEL','REVIEW','BLOCKED'].includes(envelope.type)) {
       this.routeReviews();
       this.dispatchPool();
@@ -575,9 +593,98 @@ export class CodotService extends EventEmitter {
     };
   }
 
+  configureSpeed({mode,project_id,priority=0,min=0,max=6}) {
+    const policy=this.store.speed();
+    if (mode!==undefined && !['turbo','balanced','eco'].includes(mode))
+      throw new CodotError('INVALID_MODE','Unknown speed');
+    if (project_id!==undefined) {
+      if (!this.store.listProjects().some(p=>p.project_id===project_id) ||
+          ![priority,min,max].every(Number.isInteger) || min<0 || max<1 || min>max || max>6 || priority<0 || priority>100)
+        throw new CodotError('INVALID_LIMIT','Invalid project limits');
+      const projects={...policy.projects,[project_id]:{priority,min,max}};
+      if (Object.values(projects).reduce((n,x)=>n+x.min,0)>6)
+        throw new CodotError('INVALID_LIMIT','项目最低保障席位总数超过六席');
+      this.store.setMeta('project_limits',JSON.stringify(projects));
+    }
+    if (mode) this.store.setMeta('speed',mode);
+    this.routeReviews();
+    this.dispatchPool();
+    this.emit('event',{kind:'mode',speed:this.store.speed()});
+    return this.store.speed();
+  }
+
+  createBatch(tasks,source='api') {
+    if (!this.store.isCodotEnabled()) throw new CodotError('CODOT_DISABLED','CoDot disabled',409);
+    if (!Array.isArray(tasks) || !tasks.length || tasks.length>this.store.speed().batch ||
+        tasks.some(t=>typeof t?.task_id!=='string' || !t.task_id.trim() || t.task_id!==t.task_id.trim() ||
+          (t.assignees && (!Array.isArray(t.assignees) || t.assignees.some(id=>String(id).trim()==='relay'))) || t.to || t.assignee || t.from || this.store.getTask(t.task_id)) ||
+        new Set(tasks.map(t=>t.task_id.trim())).size!==tasks.length)
+      throw new CodotError('INVALID_BATCH','Use distinct new task IDs within the current mode limit.');
+    if (new Set(tasks.map(t=>t.message_id).filter(Boolean)).size!==tasks.filter(t=>t.message_id).length)
+      throw new CodotError('INVALID_BATCH','Duplicate message IDs');
+    const members=new Set();
+    for (const job of tasks.filter(t=>t.integrates?.length)) {
+      if (new Set(job.integrates).size!==job.integrates.length) throw new CodotError('INVALID_BATCH','Duplicate input');
+      if (job.depends_on?.length) throw new CodotError('INVALID_BATCH','Use integrates alone for a shared build.');
+      for (const id of job.integrates) {
+        const input=tasks.find(t=>t.task_id===id);
+        if (!input || members.has(id) || input.integrates?.length || input.depends_on?.length)
+          throw new CodotError('INVALID_BATCH','Use independent inputs in the same batch.');
+        for (const sibling of tasks.filter(t=>members.has(t.task_id) && job.integrates.includes(t.task_id))) {
+          const locks=normalizeList(input.resource_locks).map(x=>x.toLowerCase());
+          if (normalizeList(sibling.resource_locks).some(x=>locks.includes(x.toLowerCase())))
+            throw new CodotError('INVALID_BATCH','Input resource locks must be disjoint');
+        }
+        members.add(id);
+      }
+    }
+    this.store.atomic(()=>{
+      this.collecting=true;
+      try {
+        for (const task of [...tasks].sort((a,b)=>(a.integrates?.length||0)-(b.integrates?.length||0)))
+          this.createTask(task,source);
+      } finally { this.collecting=false; }
+    });
+    this.dispatchPool();
+    this.emit('event',{kind:'agent'});
+    return tasks.map(t=>this.store.getTask(t.task_id));
+  }
+
+  reviewBatch({from,reviews}) {
+    if (!from || !Array.isArray(reviews) || !reviews.length || reviews.length>24)
+      throw new CodotError('INVALID_BATCH','Expected 1–24 explicit decisions.');
+    return reviews.map(item=>{
+      try {
+        if (!item?.task_id || !Number.isInteger(item.revision) || !item.verdict)
+          throw new Error('Specify task_id, revision and verdict');
+        const {task,duplicate}=this.submitReview(item.task_id,{...item,from});
+        return {task_id:item.task_id,status:task.status,revision:task.revision,duplicate};
+      } catch (e) { return {task_id:item?.task_id,error:e.message}; }
+    });
+  }
+
+  claimReview({task_id,revision,seat,action='claim',request_seq}) {
+    const task=this.store.getTask(task_id);
+    const last=this.store.listMessages({taskId:task_id,type:'REVIEW_REQUEST',limit:1})[0];
+    if (!this.store.isCodotEnabled() || task?.status!=='PENDING_REVIEW' || task.revision!==revision ||
+        seat!==task.reviewer_id || !this.store.isReviewHead(task) || !last?.to.includes(seat) ||
+        last.revision!==revision || last.seq!==request_seq || !['claim','release'].includes(action))
+      throw new CodotError('INVALID_CLAIM','Check the current REVIEW_REQUEST.',409);
+    const expires=Date.now()+(action==='claim'?600000:60000);
+    this.store.db.prepare('INSERT OR REPLACE INTO review_claims VALUES(?,?,?,?,?)')
+      .run(task_id,revision,seat,expires,Number(action==='release'));
+    this.routeReviews();
+    this.dispatchPool();
+    return {task_id,revision,seat,action,expires};
+  }
+
   dispatchPool(envelope=null) {
     if (!this.store.isCodotEnabled()) return;
     if (!envelope && !this.store.db.prepare("SELECT 1 FROM tasks WHERE status='QUEUED' LIMIT 1").get()) return;
+    if (this.collecting && envelope) {
+      this.pool.queue(envelope);
+      return this.store.getTask(envelope.task_id);
+    }
     const assigned=this.pool.atomic(()=>{
       if(envelope) this.pool.queue(envelope);
       return this.pool.dispatch();
@@ -627,6 +734,7 @@ export class CodotService extends EventEmitter {
 
     const charter = readCharterStatus(this.config);
     const payload = {
+      integrates: input.integrates?.map(id=>({task_id:id,revision:this.store.getTask(id)?.revision})),
       priority: input.priority,
       difficulty: input.difficulty,
       required_tags: input.required_tags,

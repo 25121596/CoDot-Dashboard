@@ -1,4 +1,4 @@
-# CoDot Dashboard v0.2.4
+# CoDot Dashboard v0.2.5
 
 > **【我们认为，5小时额度就应该能使用5小时】**  
 > 仍在为codex额度不足而烦恼？还在被5小时限制所禁锢？总在抱怨Dot空有额度无法真正干活？或许你需要......
@@ -8,11 +8,44 @@
 - **只监测 + 可终止，派工与验收全回 Codex**；
 - **内置真实 Codex 用量与 5h/7d 配额监控**（只读增量扫描 `~/.codex/sessions/**/*.jsonl`）；
 - **首次打开自动注入当前版本宪章**，支持从 GitHub Release **一键更新软件与宪章**；
-- **一键安装器 `CoDot-Setup-v0.2.4.exe`**：双击即可完成安装、桌面/开始菜单快捷方式、**自动安全配置 Codex MCP** 与插件暂存。
+- **一键安装器 `CoDot-Setup-v0.2.5.exe`**：双击即可完成安装、桌面/开始菜单快捷方式、**自动安全配置 Codex MCP** 与插件暂存。
 
-> 配套通用宪章见 [CHARTER.md](CHARTER.md)（v0.2.4），架构说明见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)。
+> 配套通用宪章见 [CHARTER.md](CHARTER.md)（v0.2.5），架构说明见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)。
 
 ---
+
+## 0.2.5 流水线调度
+
+默认启用极速模式。通过看板顶部选择模式，设置随服务重启保留。切换不会抢占已经开始的工作。
+
+|模式|并发席位上限|每次批量派工上限|项目选择|
+|---|---:|---:|---|
+|极速 turbo|6|24|全项目按优先级、等待时间及解除阻塞收益调度|
+|均衡 balanced|6|12|默认项目加 100 分，有空位时承接其他项目|
+|节能 eco|3|3|仅向默认项目新派执行任务，继续处理待验成果|
+
+在项目视图中打开「项目配额」设置执行席上限、优先保障数及优先级。保障是优先分配可用席位，允许借用，不会越过技能、依赖、路径或资源锁限制。首验按负载在 1–3 席之间动态分配，集成任务使用常规执行席。看板继续只管理调度策略与停工，派工通过 Codex。
+
+### 批量派工与联合集成
+
+使用 `codot_create_batch` 投递整批新任务。每项提供全局唯一 ID 和具体目标。独立任务可以提前排队，执行席交付即参与下一次调度。普通 `depends_on` 仍等待终审通过。示例请求如下。
+
+```json
+{"tasks":[
+  {"task_id":"scene-ground","objective":"调整地面材质并提交文件","allowed_paths":["ground"]},
+  {"task_id":"scene-light","objective":"调整环境光并提交文件","allowed_paths":["light"]},
+  {"task_id":"scene-build","objective":"集成并提交同机位对比图","integrates":["scene-ground","scene-light"],"allowed_paths":["preview"],"resource_locks":["gpu"],"preferred_seat":"worker-6"}
+]}
+```
+
+联合集成要求同批、同项目、互相独立、无前置依赖的输入。写入路径和资源锁应互不重叠。把共用构建锁只放在集成任务上。所有输入到达 RESULT 后，集成席收到一次 ASSIGN 和 `shared_inputs`。提交构建结果后，首验请求携带共享证据 `bundle`。优先分配同一独立审核人，若六席全部参与则按单排除各自作者。每个修订仍需各自的首验、终审。阻塞时指挥端可要求返工。取消尚未集成的输入会取消排队中的构建并释放其他输入的首验。
+
+### 首验与调度接口
+
+- `codot_review_claim` 传入 task_id、revision、seat 和最新 REVIEW_REQUEST 的 request_seq（standby 返回的 next_seq）。action 为 claim 时认领或续期 10 分钟，release 时主动释放。长任务须在到期前续期。失去资格、到期或释放后可重新派发。读取通知本身不会代替确认。
+- `codot_review_batch` 传入 from 和 reviews，按当前队首顺序逐条提供 task_id、revision、verdict 和证据。逐条检查返回值，部分成功时仅重试未通过的项。指挥端使用独立的终审调用。
+- `codot_speed` 设置 mode，或传入 project_id、priority、min、max。使用 `codot_status` 检查 speed 和项目列表。
+- 对应 HTTP POST 接口为 `/api/batch`、`/api/review-claim`、`/api/review-batch`、`/api/speed`。升级后重启后台与 MCP 连接以载入新工具。
 
 ## 多项目管理与调度
 
@@ -24,7 +57,7 @@
 
 ## Windows 一键安装（推荐）
 
-从 [GitHub Release](https://github.com/25121596/CoDot-Dashboard/releases/latest) 下载 **`CoDot-Setup-v0.2.4.exe`**，双击运行即可（需要 Node.js >= 22.13，推荐 Node 24 LTS）：
+从 [GitHub Release](https://github.com/25121596/CoDot-Dashboard/releases/latest) 下载 **`CoDot-Setup-v0.2.5.exe`**，双击运行即可（需要 Node.js >= 22.13，推荐 Node 24 LTS）：
 
 也可以一行命令安装：
 
@@ -35,7 +68,7 @@
 2. 创建桌面与开始菜单快捷方式 **CoDot Dashboard**；
 3. 自动备份 `~/.codex/config.toml` 后写入 `[mcp_servers.codot]`（若你已手动配置过，则保留原配置不覆盖）；
 4. 暂存 Codex 原生插件包至 `~/.codex/plugins/local/codot`；
-5. 自动启动托盘 App 并注入 `v0.2.4` 宪章。
+5. 自动启动托盘 App 并注入 `v0.2.5` 宪章。
 
 ---
 
@@ -93,7 +126,7 @@ codot doctor       # 环境、浏览器、托盘、systemd 与服务体检
 ```powershell
 npm test                                                         # 运行全部测试
 powershell -ExecutionPolicy Bypass -File .\scripts\build-installer.ps1  # 构建 CoDot.exe + zip + CoDot-Setup.exe
-git tag v0.2.4 && git push --tags                                # 触发 GitHub Actions 自动发版
+git tag v0.2.5 && git push --tags                                # 触发 GitHub Actions 自动发版
 ```
 
 ## License

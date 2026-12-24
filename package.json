@@ -1,6 +1,6 @@
 {
   "name": "codot-dashboard",
-  "version": "0.2.4",
+  "version": "0.2.5",
   "description": "Lightweight local relay & graphical dashboard for multi-agent CoDot workflows (no Gmail required).",
   "type": "module",
   "license": "MIT",
