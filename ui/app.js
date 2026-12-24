@@ -373,7 +373,7 @@ function render() {
         .map((m) => {
           const p = m.payload || {};
           const summary = p.title || p.evidence || p.notes || p.reason || p.risks || p.objective || '';
-          const timeStr = (m.timestamp || '').slice(11, 19);
+          const timeStr = fmtLocalTime(m.timestamp);
           return `
             <div class="feed-item" data-task-id="${esc(m.task_id)}">
               <div class="feed-head">
@@ -406,7 +406,7 @@ function render() {
     <div><span class="muted">软件版本：</span><code>v${esc(ch.app_version || '0.1.0')}</code></div>
     <div><span class="muted">宪章版本：</span><code>v${esc(ch.charter_version || '0.1.0')}</code> · <span class="muted">SHA-256：</span><code>${esc(ch.sha256_short || '-')}</code></div>
     <div><span class="muted">托管路径：</span><code>${esc(ch.managed_path || '-')}</code></div>
-    <div><span class="muted">注入时间：</span><span>${esc(ch.injected_at ? ch.injected_at.replace('T', ' ').slice(0, 19) : '未记录')}</span></div>
+    <div><span class="muted">注入时间：</span><span>${esc(ch.injected_at ? fmtLocalDateTime(ch.injected_at) : '未记录')}</span></div>
   `;
   const am = state.agents_md_status || {};
   if (am.has_personal_charter && !am.has_codot_block) {
@@ -419,6 +419,26 @@ function render() {
   if (!$('update-repo-input').value && state.github_repo) {
     $('update-repo-input').value = state.github_repo;
   }
+}
+
+function fmtLocalTime(iso) {
+  if (!iso) return '';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return String(iso).slice(11, 19);
+  const hh = String(d.getHours()).padStart(2, '0');
+  const mm = String(d.getMinutes()).padStart(2, '0');
+  const ss = String(d.getSeconds()).padStart(2, '0');
+  return `${hh}:${mm}:${ss}`;
+}
+
+function fmtLocalDateTime(iso) {
+  if (!iso) return '';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return String(iso).replace('T', ' ').slice(0, 19);
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  return `${y}-${m}-${day} ${fmtLocalTime(iso)}`;
 }
 
 function fmtTokens(n) {
@@ -456,18 +476,33 @@ function renderCodexUsageBar() {
 
   const p = u.rate_limits?.primary;
   const s = u.rate_limits?.secondary;
-  const pPct = p ? Math.min(100, Math.round(p.used_percent)) : null;
-  const sPct = s ? Math.min(100, Math.round(s.used_percent)) : null;
+  const nowSec = Math.floor(Date.now() / 1000);
+  const pExpired = Boolean(p && (p.expired || (p.resets_at && nowSec >= p.resets_at)));
+  const sExpired = Boolean(s && (s.expired || (s.resets_at && nowSec >= s.resets_at)));
+  const pPct = p ? (pExpired ? 0 : Math.min(100, Math.round(p.used_percent))) : null;
+  const sPct = s ? (sExpired ? 0 : Math.min(100, Math.round(s.used_percent))) : null;
+  const pLastPct = p ? Math.round(p.last_reported_used_percent ?? p.used_percent ?? 0) : null;
+  const sLastPct = s ? Math.round(s.last_reported_used_percent ?? s.used_percent ?? 0) : null;
   const todayTotal = u.today?.total_tokens || 0;
   const cacheRate = u.today?.input_tokens > 0
     ? Math.round((u.today.cached_input_tokens / u.today.input_tokens) * 100)
     : 0;
   const delta = u.codot_on_delta_tokens;
+  const pSub = !p
+    ? '无数据'
+    : pExpired
+      ? `已于 ${fmtLocalTime(p.resets_at * 1000).slice(0, 5)} 重置（上次 ${pLastPct}%）`
+      : fmtReset(p.resets_at);
+  const sSub = !s
+    ? '无数据'
+    : sExpired
+      ? `已重置（上次 ${sLastPct}%）`
+      : fmtReset(s.resets_at);
 
   bar.innerHTML = `
     <div class="usage-item">
       <div class="usage-top">
-        <span class="muted">Codex 今日用量</span>
+        <span class="muted">Codex 今日用量 (${esc((u.today_key || '').slice(5))})</span>
         <span class="usage-val">${esc(fmtTokens(todayTotal))}</span>
       </div>
       <div class="usage-sub">缓存命中 ${cacheRate}% · 输出 ${esc(fmtTokens(u.today?.output_tokens || 0))} · 近7天 ${esc(fmtTokens(u.last_7d?.total_tokens || 0))}</div>
@@ -477,7 +512,7 @@ function renderCodexUsageBar() {
         <span class="muted">本次 CoDot ON 增量</span>
         <span class="usage-val">${delta !== null && delta !== undefined ? `+${esc(fmtTokens(delta))}` : '—'}</span>
       </div>
-      <div class="usage-sub">${u.codot_on_since ? `自 ${esc(u.codot_on_since.slice(11, 19))} 起累计` : 'CoDot 关闭中'}</div>
+      <div class="usage-sub">${u.codot_on_since ? `自 ${esc(fmtLocalDateTime(u.codot_on_since).slice(5))} 起累计` : 'CoDot 关闭中'}</div>
     </div>
     <div class="usage-item">
       <div class="usage-top">
@@ -485,7 +520,7 @@ function renderCodexUsageBar() {
         <span class="usage-val">${pPct !== null ? `${pPct}%` : '—'}</span>
       </div>
       <div class="${meterClass(pPct || 0)}"><span style="width:${pPct || 0}%"></span></div>
-      <div class="usage-sub">${p ? esc(fmtReset(p.resets_at)) : '无数据'}</div>
+      <div class="usage-sub">${esc(pSub)}</div>
     </div>
     <div class="usage-item">
       <div class="usage-top">
@@ -493,7 +528,7 @@ function renderCodexUsageBar() {
         <span class="usage-val">${sPct !== null ? `${sPct}%` : '—'}</span>
       </div>
       <div class="${meterClass(sPct || 0)}"><span style="width:${sPct || 0}%"></span></div>
-      <div class="usage-sub">${s ? esc(fmtReset(s.resets_at)) : '无数据'}${u.rate_limits?.plan_type ? ` · ${esc(u.rate_limits.plan_type)}` : ''} · 自动轮询15s</div>
+      <div class="usage-sub">${esc(sSub)}${u.rate_limits?.plan_type ? ` · ${esc(u.rate_limits.plan_type)}` : ''} · 自动轮询15s</div>
     </div>
     <div class="btn-row">
       <button type="button" class="btn btn-sm" id="btn-open-usage">明细</button>
@@ -551,7 +586,7 @@ function renderUsageModal() {
         </tbody>
       </table>
     </div>
-    <div class="muted small">数据来源（只读）：<code>${esc(u.sessions_dir)}</code> · 已扫描 ${esc(u.file_count)} 个会话文件 · 上次扫描 ${esc((u.scanned_at || '').slice(11, 19))}</div>
+    <div class="muted small">数据来源（只读）：<code>${esc(u.sessions_dir)}</code> · 已扫描 ${esc(u.file_count)} 个会话文件 · 上次扫描 ${esc(fmtLocalTime(u.scanned_at))}${u.rate_limits_updated_at ? ` · 配额采样 ${esc(fmtLocalDateTime(u.rate_limits_updated_at))}` : ''}</div>
   `;
 }
 
@@ -603,7 +638,7 @@ function renderTaskDetail(taskId) {
     <div class="sub-block">
       <h4>消息历史（${taskMsgs.length}）</h4>
       <div class="kv-box">
-        ${taskMsgs.map((m) => `<div><span class="badge badge-${esc(m.type)}">${esc(m.type)}</span> <code>${esc(m.from)} → ${esc(m.to.join(','))}</code> <span class="muted small">r${m.revision} · ${esc((m.timestamp || '').slice(11, 19))}</span></div>`).join('')}
+        ${taskMsgs.map((m) => `<div><span class="badge badge-${esc(m.type)}">${esc(m.type)}</span> <code>${esc(m.from)} → ${esc(m.to.join(','))}</code> <span class="muted small">r${m.revision} · ${esc(fmtLocalDateTime(m.timestamp))}</span></div>`).join('')}
       </div>
     </div>
   `;

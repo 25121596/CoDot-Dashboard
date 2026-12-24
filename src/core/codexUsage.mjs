@@ -114,13 +114,14 @@ export class CodexUsageScanner {
     for (const fileInfo of jsonlFiles) {
       seenPaths.add(fileInfo.path);
       const cached = this.fileCache.get(fileInfo.path);
-      if (cached && cached.size === fileInfo.size && cached.mtimeMs === fileInfo.mtimeMs) {
+      const pathDateMs = inferDateMsFromPath(fileInfo.path);
+      const effectiveMtimeMs = Math.max(fileInfo.mtimeMs || 0, cached?.latestRateTs || 0, pathDateMs || 0);
+
+      // Re-scan if size grew/shrank OR offset lags behind size (guards against frozen Windows NTFS mtimeMs).
+      if (cached && cached.size === fileInfo.size && cached.offset === fileInfo.size && cached.mtimeMs === fileInfo.mtimeMs) {
         continue;
       }
-      if (fileInfo.mtimeMs < cutoffMs && cached) {
-        continue;
-      }
-      if (fileInfo.mtimeMs < cutoffMs && !cached) {
+      if (effectiveMtimeMs < cutoffMs) {
         continue;
       }
 
@@ -205,14 +206,19 @@ export class CodexUsageScanner {
       }
     }
 
-    const byDay = [...dayMap.entries()]
-      .sort((a, b) => a[0].localeCompare(b[0]))
-      .slice(-7)
-      .map(([day, totals]) => ({ day, ...totals }));
+    // Emit exact 7 calendar days ending at todayKey so the chart always matches last_7d.
+    const byDay = [];
+    for (let i = 6; i >= 0; i--) {
+      const k = localDayKey(new Date(now - i * DAY_MS));
+      byDay.push({ day: k, ...(dayMap.get(k) || emptyTotals()) });
+    }
 
     const byModel = [...modelMap.entries()]
       .map(([model, totals]) => ({ model, ...totals }))
       .sort((a, b) => b.total_tokens - a.total_tokens);
+
+    const nowSec = Math.floor(now / 1000);
+    const rateLimits = bestRateLimits ? annotateRateLimitsExpiry(bestRateLimits, nowSec) : null;
 
     this.lastSummary = {
       available: true,
@@ -225,12 +231,41 @@ export class CodexUsageScanner {
       all_time: allTime,
       by_day: byDay,
       by_model: byModel,
-      rate_limits: bestRateLimits,
+      rate_limits: rateLimits,
+      rate_limits_updated_at: bestRateTs > 0 ? new Date(bestRateTs).toISOString() : null,
       context_window: contextWindow,
     };
     this.lastScanAt = now;
     return this.lastSummary;
   }
+}
+
+function inferDateMsFromPath(filePath) {
+  const m = /[\\/](\d{4})[\\/](\d{2})[\\/](\d{2})[\\/]/.exec(String(filePath || ''));
+  if (!m) return 0;
+  const d = new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]), 23, 59, 59);
+  return Number.isNaN(d.getTime()) ? 0 : d.getTime();
+}
+
+function annotateWindowExpiry(win, nowSec) {
+  if (!win) return null;
+  const resetsAt = win.resets_at ? Number(win.resets_at) : null;
+  const expired = Boolean(resetsAt && nowSec >= resetsAt);
+  const rawPct = Number(win.used_percent || 0);
+  return {
+    ...win,
+    expired,
+    last_reported_used_percent: rawPct,
+    used_percent: expired ? 0 : rawPct,
+  };
+}
+
+function annotateRateLimitsExpiry(rl, nowSec) {
+  return {
+    ...rl,
+    primary: annotateWindowExpiry(rl.primary, nowSec),
+    secondary: annotateWindowExpiry(rl.secondary, nowSec),
+  };
 }
 
 function listJsonlFiles(rootDir) {
