@@ -24,6 +24,24 @@ const LANES = [
 
 let token = bootstrapToken();
 let state = null;
+let projectFilter = sessionStorage.getItem('codot_project') || '';
+let requestId = 0;
+const projectQuery = () => projectFilter ? '?project_id=' + encodeURIComponent(projectFilter) : '';
+async function fetchDashboard() {
+  const id = ++requestId;
+  const next = await api('GET', '/api/state' + projectQuery());
+  if (id !== requestId) return false;
+  state = next;
+  return true;
+}
+async function selectProject(id) {
+  projectFilter = id;
+  sessionStorage.setItem('codot_project', id);
+  expandedDone = false;
+  activeTaskId = null;
+  await refreshQuietly();
+}
+
 let eventSource = null;
 let activeTaskId = null;
 
@@ -99,7 +117,7 @@ function showAuthGate(errText = '') {
 }
 
 async function loadState() {
-  state = await api('GET', '/api/state');
+  if (!await fetchDashboard()) return;
   $('auth-gate').classList.add('hidden');
   render();
 }
@@ -113,7 +131,7 @@ function connectSse() {
   eventSource.addEventListener('ready', () => $('sse-dot').classList.add('live'));
   eventSource.addEventListener('message', e => {
     const m = JSON.parse(e.data).message;
-    if (m && ['WAKE','ACK_TIMEOUT','REVIEW_REQUEST','REVIEW_RELEASE'].includes(m.type)) {
+    if (m && (!projectFilter || m.project_id === projectFilter) && ['WAKE','ACK_TIMEOUT','REVIEW_REQUEST','REVIEW_RELEASE'].includes(m.type)) {
       toast([m.task_id, m.payload.seat || m.to.join(', '), m.payload.summary].join(' · '));
     }
     refreshQuietly();
@@ -140,7 +158,7 @@ function connectSse() {
 
 async function refreshQuietly() {
   try {
-    state = await api('GET', '/api/state');
+    if (!await fetchDashboard()) return;
     render();
     if (activeTaskId) renderTaskDetail(activeTaskId);
   } catch {
@@ -171,7 +189,7 @@ $('history-clear').onclick=()=>{
     done.forEach(t=>hiddenDone.add(doneKey(t)));saveHistory();
   }
 };
-$('history-restore').onclick=()=>{hiddenDone.clear();saveHistory();};
+$('history-restore').onclick=()=>{state.tasks.forEach(t=>hiddenDone.delete(doneKey(t)));saveHistory();};
 
 function render() {
   if (!state) return;
@@ -183,7 +201,20 @@ function render() {
   $('codot-toggle-text').textContent = enabled ? 'ON' : 'OFF';
   $('paused-banner').classList.toggle('hidden', enabled);
 
-  $('workspace-pill').textContent = `${state.project_id} · ${state.workspace_root}`;
+  const projects = state.projects || [];
+  const selected = projects.find(p => p.project_id === state.selected_project);
+  const view = selected ? [selected] : projects;
+  const sum = key => view.reduce((n,p) => n + p[key], 0);
+  $('project-select').replaceChildren(new Option('全部项目 · ' + projects.length,''),
+    ...projects.map(p => new Option(p.project_id + (p.project_id === state.project_id ? ' · 默认' : '') + '  (' + p.active + ')',p.project_id)));
+  $('project-select').value = state.selected_project || '';
+  $('project-progress').textContent = `进行中 ${sum('active')} · 排队 ${sum('queued')} · 阻塞 ${sum('blocked')} · 完成 ${sum('done')}`;
+  $('project-path').textContent = selected?.workspace_root || '全部项目共享六席';
+  $('project-path').title = $('project-path').textContent;
+  $('project-default').hidden = !selected || selected.project_id === state.project_id;
+  $('project-stop').hidden = !selected;
+  $('project-stop').disabled = !selected?.active;
+  $('workspace-pill').textContent = `默认 · ${state.project_id} · ${state.workspace_root}`;
   const rp = state.reviewer_pool || { max_reviewers: 3, queued_reviews: 0 };
   $('metrics-summary').textContent = `待审 ${rp.queued_reviews} · 活跃审核席 ${(rp.active_reviewers || []).length}/${rp.max_reviewers} · ${state.tasks.length} 任务 · Seq ${state.latest_seq}`;
   document.querySelectorAll('#reviewer-seg .seg-btn').forEach((btn) => {
@@ -196,8 +227,10 @@ function render() {
   const subAgents = state.agents.filter((a) => a.role === 'worker' || a.role === 'reviewer');
   const onCodot = subAgents.filter((a) => a.activity_scope === 'CODOT' || ['ASSIGNED', 'RUNNING', 'REVIEWING'].includes(a.status));
   const onOther = subAgents.filter((a) => a.activity_scope === 'OTHER' || a.status === 'BUSY_OTHER');
-  const blockedAgents = state.agents.filter((a) => a.status === 'BLOCKED' || a.activity_scope === 'BLOCKED');
+  const blockedAgents = state.agents.filter(a => !a.current_task_id && (!state.selected_project || a.activity_project === state.selected_project) && (a.status === 'BLOCKED' || a.activity_scope === 'BLOCKED'));
   const activeTasks = state.tasks.filter((t) => !['DONE', 'CANCELLED'].includes(t.status));
+  const awaitingEvidenceCount = state.tasks.filter((t) => t.status === 'BLOCKED' && t.block_kind === 'AWAITING_EVIDENCE').length;
+  const errorBlockedCount = state.tasks.filter((t) => t.status === 'BLOCKED' && t.block_kind !== 'AWAITING_EVIDENCE').length;
 
   let overallText = '空闲待命';
   let overallClass = 'is-ok';
@@ -206,14 +239,14 @@ function render() {
     overallText = '已暂停 (OFF)';
     overallClass = 'is-warn';
     overallSub = '新派工已拦停，仅允许监测与终止';
-  } else if (state.conflicts.length > 0 || blockedAgents.length > 0) {
+  } else if (state.conflicts.length > 0 || blockedAgents.length > 0 || errorBlockedCount > 0) {
     overallText = '存在阻塞 / 冲突';
     overallClass = 'is-danger';
-    overallSub = `${blockedAgents.length} 个受阻代理 · ${state.conflicts.length} 处路径冲突`;
-  } else if (onCodot.length > 0 || activeTasks.length > 0) {
+    overallSub = `${blockedAgents.length + errorBlockedCount} 个受阻 · ${state.conflicts.length} 冲突${awaitingEvidenceCount ? ` · ${awaitingEvidenceCount} 待证据` : ''}`;
+  } else if (activeTasks.length > 0) {
     overallText = '协同运行中';
-    overallClass = 'is-ok';
-    overallSub = `${activeTasks.length} 个活跃任务流转中`;
+    overallClass = awaitingEvidenceCount > 0 ? 'is-warn' : 'is-ok';
+    overallSub = `${activeTasks.length} 个活跃任务${awaitingEvidenceCount ? `（含 ${awaitingEvidenceCount} 单待证据）` : '流转中'}`;
   }
 
   $('summary-strip').innerHTML = `
@@ -260,7 +293,7 @@ function render() {
   $('history-toggle').hidden=!older;
   $('history-toggle').textContent=expandedDone?'收起较早任务':'展开更早完成的 '+older+' 条';
   $('history-clear').disabled=!done.length;
-  $('history-restore').hidden=!hiddenDone.size;
+  $('history-restore').hidden=!state.tasks.some(t=>hiddenDone.has(doneKey(t)));
   // Roster cards with explicit CoDot vs OTHER activity description
   $('roster-grid').innerHTML = state.agents
     .map((a) => {
@@ -279,6 +312,7 @@ function render() {
         : (STATUS_LABELS[a.status] || a.status);
 
       let activityText = a.activity_label || '';
+      if (activityText && a.activity_project) activityText = a.activity_project + ' · ' + activityText;
       if (!activityText) {
         if (a.role === 'relay') activityText = '纯透传总线（不制作、不决策）';
         else if (isOther) activityText = '正在处理其他非 CoDot 工作（未填写说明）';
@@ -338,16 +372,20 @@ function render() {
               const job=pool.jobs.find(j=>j.task_id===t.task_id);
               const hasConflict = conflictTasks.has(t.task_id);
               const firstPath = t.allowed_paths?.[0] || '';
+              const isAwaitingEv = t.status === 'BLOCKED' && t.block_kind === 'AWAITING_EVIDENCE';
+              const statusBadgeClass = isAwaitingEv ? 'AWAITING_EVIDENCE' : t.status;
+              const statusBadgeLabel = isAwaitingEv ? '待证据' : (STATUS_LABELS[t.status] || t.status);
               return `
                 <article class="task-card ${hasConflict ? 'conflict' : ''}" data-task-id="${esc(t.task_id)}">
                   <div class="task-meta">
-                    <span class="task-id">${esc(t.task_id)} · r${t.revision}</span>
-                    <span class="badge badge-${esc(t.status)}">${esc(STATUS_LABELS[t.status] || t.status)}</span>
+                    <span class="task-id">${esc(t.project_id)} · ${esc(t.task_id)} · r${t.revision}</span>
+                    <span class="badge badge-${esc(statusBadgeClass)}">${esc(statusBadgeLabel)}</span>
                   </div>
                   <div class="task-title">${esc(t.title)}</div>
                   ${job?`<div class="small muted pool-tags">${esc(job.reason)}</div>`:''}
                   <div class="task-tags">
                     ${t.assignees.map((id) => `<span class="badge">${esc(id)}</span>`).join('')}
+                    ${(job?.resource_locks || []).map((l) => `<span class="badge badge-LOCK">锁:${esc(l)}</span>`).join('')}
                     ${hasConflict ? '<span class="badge badge-CONFLICT">路径冲突</span>' : ''}
                     ${t.last_review_verdict ? `<span class="badge badge-${esc(t.last_review_verdict)}">审:${esc(t.last_review_verdict)}</span>` : ''}
                     ${firstPath ? `<span class="badge" title="${esc(t.allowed_paths.join(', '))}">${esc(firstPath)}</span>` : ''}
@@ -392,8 +430,7 @@ function render() {
 
   $('mcp-snippet').textContent = JSON.stringify(state.mcp_config || {}, null, 2);
   $('spool-dir-text').textContent = state.spool_dir || '';
-  $('ws-project-input').value = state.project_id || '';
-  $('ws-root-input').value = state.workspace_root || '';
+
   const ms = state.mcp_status || {};
   $('mcp-status-hint').textContent = ms.configured
     ? `已检测到 [mcp_servers.codot]（${ms.config_path}）`
@@ -690,8 +727,31 @@ $('codot-toggle').onclick = async () => {
 };
 
 $('btn-update').onclick = () => $('modal-update').classList.remove('hidden');
-$('btn-connect').onclick = () => $('modal-connect').classList.remove('hidden');
-$('workspace-pill').onclick = () => $('modal-connect').classList.remove('hidden');
+function editProject(project) {
+  $('ws-project-input').value = project?.project_id || '';
+  $('ws-root-input').value = project?.workspace_root || '';
+  $('modal-connect').classList.remove('hidden');
+  $('ws-project-input').focus();
+}
+$('btn-connect').onclick = () => editProject(state.projects.find(p=>p.project_id===state.selected_project) || state);
+$('workspace-pill').onclick = () => editProject(state);
+$('project-add').onclick = () => editProject(null);
+$('project-select').onchange = e => selectProject(e.target.value);
+$('project-default').onclick = async () => {
+  try {
+    await api('POST','/api/workspace',{project_id:state.selected_project, make_default:true});
+    await refreshQuietly();
+  } catch (err) { toast(err.message); }
+};
+$('project-stop').onclick = async () => {
+  const id = state.selected_project;
+  if (!id || !confirm('终止项目「' + id + '」所有未完成任务？其他项目继续运行。')) return;
+  try {
+    const res = await api('POST','/api/stop-project',{project_id:id});
+    toast('已终止 ' + res.cancelled.length + ' 项任务');
+    await refreshQuietly();
+  } catch (err) { toast(err.message); }
+};
 
 $('btn-reinject-charter').onclick = async () => {
   try {
@@ -798,7 +858,7 @@ $('btn-stop-all').onclick = async () => {
 
 $('btn-export').onclick = async () => {
   try {
-    const res = await fetch('/api/export', { headers: { Authorization: `Bearer ${token}` } });
+    const res = await fetch('/api/export' + projectQuery(), { headers: { Authorization: `Bearer ${token}` } });
     const blob = await res.blob();
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
@@ -834,12 +894,14 @@ $('btn-copy-mcp').onclick = async () => {
 $('form-workspace').onsubmit = async (e) => {
   e.preventDefault();
   try {
-    await api('POST', '/api/workspace', {
+    const saved = await api('POST', '/api/workspace', {
+      make_default:false,
       project_id: $('ws-project-input').value.trim(),
       workspace_root: $('ws-root-input').value.trim(),
     });
-    toast('已更新项目目录');
-    await refreshQuietly();
+    $('modal-connect').classList.add('hidden');
+    toast('已保存项目');
+    await selectProject(saved.project_id);
   } catch (err) {
     toast(`保存失败：${err.message}`);
   }

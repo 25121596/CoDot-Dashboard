@@ -640,6 +640,8 @@ code {
 .badge-RESULT, .badge-PENDING_REVIEW, .badge-PENDING_FINAL, .badge-REWORK { background: var(--amber-soft); color: var(--amber); }
 .badge-REVIEW, .badge-PASS, .badge-DONE { background: var(--green-soft); color: var(--green); }
 .badge-BLOCKED, .badge-CANCEL, .badge-CANCELLED, .badge-CONFLICT { background: var(--red-soft); color: var(--red); }
+.badge-AWAITING_EVIDENCE { background: var(--purple-soft); color: var(--purple); }
+.badge-LOCK { background: var(--blue-soft); color: var(--blue); }
 
 .feed-section {
   border-left: 1px solid var(--border);
@@ -883,3 +885,11 @@ input:focus, textarea:focus, select:focus {
 .pool-tools button:disabled {opacity:.45;cursor:default}
 .pool-tags {overflow-wrap:anywhere;line-height:1.55;margin:4px 0}
 .badge-QUEUED {color:#d39c42}
+
+.projects { display:flex; flex-wrap:wrap; align-items:center; gap:10px; padding:7px 18px; font-size:12px;
+  border-bottom:1px solid var(--border); background:var(--surface); }
+.projects label { color:var(--blue); font-weight:600; }
+.projects select { max-width:280px; color:var(--text); background:#191e31; border:1px solid var(--border-hover); border-radius:6px; padding:5px 10px; }
+#project-path { flex:1; overflow:hidden; white-space:nowrap; text-overflow:ellipsis; }
+#project-progress { font-variant-numeric:tabular-nums; }
+.projects [hidden] { display:none; }

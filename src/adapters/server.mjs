@@ -112,7 +112,7 @@ export function createCodotServer(config, service) {
 async function handleApi(req, res, url, pathname, config, service, sseClients) {
   if (pathname === '/api/state' && req.method === 'GET') {
     return sendJson(res, 200, {
-      ...service.getState(),
+      ...service.getState(url.searchParams.get('project_id')),
       token_hint: `Stored in ${config.tokenPath}`,
       mcp_config: buildMcpSnippet(config),
     });
@@ -169,6 +169,7 @@ async function handleApi(req, res, url, pathname, config, service, sseClients) {
     const result = service.setWorkspace({
       project_id: body.project_id,
       workspace_root: body.workspace_root,
+      make_default: body.make_default,
     });
     return sendJson(res, 200, result);
   }
@@ -279,6 +280,13 @@ async function handleApi(req, res, url, pathname, config, service, sseClients) {
     return sendJson(res, 200, result);
   }
 
+  if (pathname === '/api/stop-project' && req.method === 'POST') {
+    const body = await readJsonBody(req);
+    const id = String(body.project_id || '').trim();
+    if (!id) return sendJson(res, 400, {error:'Project ID required'});
+    return sendJson(res, 200, service.stopAll('Project stop', 'ui', id));
+  }
+
   if (pathname === '/api/stop-all' && req.method === 'POST') {
     const body = await readJsonBody(req);
     const result = service.stopAll(body.reason, 'ui');
@@ -291,7 +299,7 @@ async function handleApi(req, res, url, pathname, config, service, sseClients) {
   }
 
   if (pathname === '/api/export' && req.method === 'GET') {
-    const jsonl = service.store.exportJsonl();
+    const jsonl = service.store.exportJsonl(url.searchParams.get('project_id'));
     res.writeHead(200, {
       'Content-Type': 'application/x-ndjson; charset=utf-8',
       'Content-Disposition': 'attachment; filename="codot-events.jsonl"',

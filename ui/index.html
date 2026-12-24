@@ -42,11 +42,20 @@
         <button id="btn-selftest" class="btn" title="运行本地回环自检（不调用真实模型）">回环自检</button>
         <button id="btn-connect" class="btn">接入配置</button>
         <button id="btn-export" class="btn">导出日志</button>
-        <button id="btn-stop-all" class="btn btn-danger">全部停工</button>
+        <button id="btn-stop-all" class="btn btn-danger">全局停工</button>
       </div>
     </header>
 
-    <div id="paused-banner" class="banner banner-warn hidden">
+    <section class="projects" aria-label="项目管理">
+      <label for="project-select">项目视图</label>
+      <select id="project-select"><option value="">全部项目</option></select>
+      <span id="project-progress"></span>
+      <span id="project-path" class="muted small"></span>
+      <button class="btn btn-sm" id="project-add">＋ 新建项目</button>
+      <button class="btn btn-sm" id="project-default">设为默认</button>
+      <button class="btn btn-sm btn-danger" id="project-stop">本项目停工</button>
+    </section>
+    <div id="paused-banner"  class="banner banner-warn hidden">
       CoDot 模式当前已关闭（<strong>OFF</strong>）：已暂停新任务派工，仅保留状态监测与 <code>CANCEL</code> 终止信号。
     </div>
 
@@ -183,12 +192,13 @@
       </div>
       <div class="detail-body">
         <div class="sub-block">
-          <h4>共享项目目录</h4>
+          <h4>项目与工作目录</h4>
           <form id="form-workspace" class="form-row-inline">
-            <input id="ws-project-input" placeholder="project_id" style="max-width:140px" />
-            <input id="ws-root-input" placeholder="本地项目根目录绝对路径" />
+            <input id="ws-project-input" required maxlength="64" placeholder="项目名称 / ID" style="max-width:140px" />
+            <input id="ws-root-input" required placeholder="本地项目根目录绝对路径" />
             <button type="submit" class="btn btn-primary">保存</button>
           </form>
+          <p class="small muted">保存后切换到该项目视图。设为默认后，未指定项目的新任务将使用此目录。六席与资源锁由全部项目共享。</p>
         </div>
         <div class="sub-block">
           <div class="sub-head">

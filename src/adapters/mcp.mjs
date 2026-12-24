@@ -15,9 +15,16 @@ const TOOLS = [
     }}
   },
   {
+    name: 'codot_save_project',
+    description: 'Register a project directory. Set make_default only to switch the default for future assignments.',
+    inputSchema: {type:'object',required:['project_id','workspace_root'],properties:{
+      project_id:{type:'string'},workspace_root:{type:'string'},make_default:{type:'boolean'}
+    }},
+  },
+  {
     name: 'codot_status',
-    description: 'Get CoDot relay status, ON/OFF toggle state, active tasks, roster, and path conflicts.',
-    inputSchema: { type: 'object', properties: {} },
+    description: 'Get CoDot relay status, ON/OFF toggle state, active tasks, roster, projects and conflicts. Optionally filter tasks by project_id.',
+    inputSchema: { type: 'object', properties: {project_id:{type:'string'}} },
   },
   {
     name: 'codot_set_enabled',
@@ -41,6 +48,14 @@ const TOOLS = [
         depends_on:{type:'array',items:{type:'string'}},required_tags:{type:'array',items:{type:'string'}},
         supports:{type:'string'},project_id:{type:'string'},workspace_root:{type:'string'},revision:{type:'integer'},
         assignees: { type: 'array', items: { type: 'string' } },
+        preferred_seat: { type: 'string', description: 'Soft affinity seat; falls back to best idle eligible seat when busy.' },
+        pin_timeout_min: { type: 'number', description: 'Optional timeout (minutes) before falling back from a busy pinned/preferred seat.' },
+        resource_locks: { type: 'array', items: { type: 'string' }, description: 'Named mutual-exclusion locks (e.g. ue-build) decoupled from allowed_paths.' },
+        supports: { type: 'array', items: { type: 'string' }, description: 'Task ID(s) unblocked by this job (adds automatic priority boost when blocked).' },
+        priority: { type: 'integer' },
+        difficulty: { type: 'integer', minimum: 1, maximum: 5 },
+        required_tags: { type: 'array', items: { type: 'string' } },
+        depends_on: { type: 'array', items: { type: 'string' } },
         reviewer_id: { type: 'string' },
         inputs: { type: 'array', items: { type: 'string' } },
         allowed_paths: { type: 'array', items: { type: 'string' } },
@@ -61,7 +76,7 @@ const TOOLS = [
         type: { type: 'string', enum: ['ASSIGN', 'ACK', 'PROGRESS', 'BLOCKED', 'RESULT', 'REVIEW', 'CANCEL'] },
         from: { type: 'string' },
         to: { type: 'array', items: { type: 'string' } },
-        payload: { type: 'object' },
+        payload: { type: 'object', properties: { block_kind: {type:'string',enum:['ERROR','AWAITING_EVIDENCE']} }, additionalProperties:true },
       },
       required: ['task_id', 'type', 'from', 'to'],
     },
@@ -170,7 +185,7 @@ export function runMcpStdio(config) {
           result: {
             protocolVersion: PROTOCOL_VERSION,
             capabilities: { tools: {} },
-            serverInfo: { name: 'codot-dashboard', version: '0.2.2' },
+            serverInfo: { name: 'codot-dashboard', version: '0.2.4' },
           },
         });
       }
@@ -226,8 +241,10 @@ async function apiRequest(config, method, pathname, body) {
 
 async function callTool(config, name, args) {
   switch (name) {
+    case 'codot_save_project':
+      return apiRequest(config,'POST','/api/workspace',{...args,make_default:args.make_default === true});
     case 'codot_status':
-      return apiRequest(config, 'GET', '/api/state');
+      return apiRequest(config, 'GET', '/api/state' + (args.project_id ? '?project_id='+encodeURIComponent(args.project_id) : ''));
     case 'codot_set_enabled':
       return apiRequest(config, 'POST', '/api/mode', { enabled: Boolean(args.enabled), source: 'mcp' });
     case 'codot_pool':return apiRequest(config,'GET','/api/pool');

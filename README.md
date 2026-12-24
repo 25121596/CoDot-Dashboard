@@ -1,4 +1,4 @@
-# CoDot Dashboard v0.2.2
+# CoDot Dashboard v0.2.4
 
 > **【我们认为，5小时额度就应该能使用5小时】**  
 > 仍在为codex额度不足而烦恼？还在被5小时限制所禁锢？总在抱怨Dot空有额度无法真正干活？或许你需要......
@@ -8,15 +8,23 @@
 - **只监测 + 可终止，派工与验收全回 Codex**；
 - **内置真实 Codex 用量与 5h/7d 配额监控**（只读增量扫描 `~/.codex/sessions/**/*.jsonl`）；
 - **首次打开自动注入当前版本宪章**，支持从 GitHub Release **一键更新软件与宪章**；
-- **一键安装器 `CoDot-Setup-v0.2.2.exe`**：双击即可完成安装、桌面/开始菜单快捷方式、**自动安全配置 Codex MCP** 与插件暂存。
+- **一键安装器 `CoDot-Setup-v0.2.4.exe`**：双击即可完成安装、桌面/开始菜单快捷方式、**自动安全配置 Codex MCP** 与插件暂存。
 
-> 配套通用宪章见 [CHARTER.md](CHARTER.md)（v0.2.2），架构说明见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)。
+> 配套通用宪章见 [CHARTER.md](CHARTER.md)（v0.2.4），架构说明见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)。
 
 ---
 
+## 多项目管理与调度
+
+- 在看板点击「新建项目」，填写项目 ID 和现有目录的绝对路径。项目视图控制任务、队列、历史、消息与日志导出。「设为默认」只影响后续未指定项目的新任务。
+- 六席、审查能力、实际写入路径和资源锁全局共享。「本项目停工」只终止选中项目的未完成任务。「全局停工」覆盖所有项目。
+- MCP 使用 `codot_save_project` 注册项目，`codot_status` 可按 `project_id` 筛选。并行会话派工时显式传入 `project_id`，可省略已登记的目录。任务 ID 全局唯一，建议使用项目名前缀或自动编号。回执按任务 ID 追溯原项目。
+- 同一轮就绪任务按优先级、等待时间及解除阻塞的收益排序，在六席上组合分配，保留更高优先级任务。已派发任务不抢占。点名超时改派保留人数和技能要求。
+- 执行席提交 `BLOCKED` 时可填写 `payload.block_kind` 为 `ERROR` 或 `AWAITING_EVIDENCE`。终审返工自动生成下一修订并排队，执行席等待新 `ASSIGN`。终审通过需要本修订的成果及独立首验记录。
+
 ## Windows 一键安装（推荐）
 
-从 [GitHub Release](https://github.com/25121596/CoDot-Dashboard/releases/latest) 下载 **`CoDot-Setup-v0.2.2.exe`**，双击运行即可（需要 Node.js >= 22.13，推荐 Node 24 LTS）：
+从 [GitHub Release](https://github.com/25121596/CoDot-Dashboard/releases/latest) 下载 **`CoDot-Setup-v0.2.4.exe`**，双击运行即可（需要 Node.js >= 22.13，推荐 Node 24 LTS）：
 
 也可以一行命令安装：
 
@@ -27,7 +35,7 @@
 2. 创建桌面与开始菜单快捷方式 **CoDot Dashboard**；
 3. 自动备份 `~/.codex/config.toml` 后写入 `[mcp_servers.codot]`（若你已手动配置过，则保留原配置不覆盖）；
 4. 暂存 Codex 原生插件包至 `~/.codex/plugins/local/codot`；
-5. 自动启动托盘 App 并注入 `v0.2.2` 宪章。
+5. 自动启动托盘 App 并注入 `v0.2.4` 宪章。
 
 ---
 
@@ -85,7 +93,7 @@ codot doctor       # 环境、浏览器、托盘、systemd 与服务体检
 ```powershell
 npm test                                                         # 运行全部测试
 powershell -ExecutionPolicy Bypass -File .\scripts\build-installer.ps1  # 构建 CoDot.exe + zip + CoDot-Setup.exe
-git tag v0.2.2 && git push --tags                                # 触发 GitHub Actions 自动发版
+git tag v0.2.4 && git push --tags                                # 触发 GitHub Actions 自动发版
 ```
 
 ## License

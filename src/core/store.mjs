@@ -115,10 +115,13 @@ export class CodotStore {
       CREATE INDEX IF NOT EXISTS idx_messages_task ON messages (task_id, seq);
       CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks (status, updated_at);
     `);
-    this.ensureAgentColumns();
+    this.ensureSchemaColumns();
   }
 
-  ensureAgentColumns() {
+  ensureSchemaColumns() {
+    if (!this.db.prepare('PRAGMA table_info(tasks)').all().some(c => c.name === 'block_kind')) {
+      this.db.exec('ALTER TABLE tasks ADD COLUMN block_kind TEXT');
+    }
     const cols = new Set(this.db.prepare('PRAGMA table_info(agents)').all().map((c) => c.name));
     if (!cols.has('activity_scope')) {
       this.db.exec("ALTER TABLE agents ADD COLUMN activity_scope TEXT NOT NULL DEFAULT 'IDLE';");
@@ -357,7 +360,30 @@ export class CodotStore {
     };
   }
 
+  listProjects(tasks = this.listTasks()) {
+    const projects = new Map();
+    const add = ({project_id, workspace_root}) => {
+      if (!projects.has(project_id)) projects.set(project_id,
+        { project_id, workspace_root, active:0, blocked:0, done:0, queued:0, total:0 });
+      return projects.get(project_id);
+    };
+    add(this.getWorkspace());
+    for (const row of this.db.prepare("SELECT value FROM meta WHERE key LIKE 'project:%' ORDER BY updated_at DESC").all())
+      add(JSON.parse(row.value));
+    for (const t of tasks) {
+      const item = add(t);
+      item.total++;
+      if (t.status === 'DONE') item.done++;
+      if (t.status === 'BLOCKED') item.blocked++;
+      if (t.status === 'QUEUED') item.queued++;
+      if (!['DONE','CANCELLED'].includes(t.status)) item.active++;
+    }
+    return [...projects.values()];
+  }
+
   setWorkspace({ project_id, workspace_root }) {
+    const prev = this.getWorkspace();
+    this.setMeta('project:' + prev.project_id, JSON.stringify(prev));
     if (project_id) this.setMeta('project_id', String(project_id).trim());
     if (workspace_root) this.setMeta('workspace_root', path.resolve(String(workspace_root)));
     return this.getWorkspace();
@@ -408,9 +434,13 @@ export class CodotStore {
     return rows.map(hydrateTask);
   }
 
-  listMessages({ taskId = null, type = null, limit = 150, afterSeq = 0 } = {}) {
+  listMessages({ projectId = null, taskId = null, type = null, limit = 150, afterSeq = 0 } = {}) {
     const clauses = ['seq > ?'];
     const params = [Number(afterSeq) || 0];
+    if (projectId) {
+      clauses.push('project_id = ?');
+      params.push(projectId);
+    }
     if (taskId) {
       clauses.push('task_id = ?');
       params.push(taskId);
@@ -643,6 +673,7 @@ export class CodotStore {
         break;
       case 'BLOCKED':
         next.status = 'BLOCKED';
+        next.block_kind = p.block_kind || null;
         next.risks = String(p.risks || p.reason || p.evidence || 'Blocked');
         if (p.evidence) next.evidence = String(p.evidence);
         this.updateAgent(msg.from, {
@@ -717,7 +748,8 @@ export class CodotStore {
             next.status = 'DONE';
             // reconcileSeats runs after the terminal status is committed.
           } else if (verdict === 'REWORK') {
-            next.status = 'REWORK';
+            // The service queues the next revision inside this same transaction.
+            return existing;
           } else {
             next.status = 'BLOCKED';
           }
@@ -776,9 +808,9 @@ export class CodotStore {
           assignees_json, reviewer_id, author_id, objective,
           inputs_json, allowed_paths_json, forbidden_paths_json,
           deliverables_json, acceptance_json, artifacts_json,
-          evidence, risks, last_review_verdict, last_review_by, last_review_notes,
+          evidence, risks, block_kind, last_review_verdict, last_review_by, last_review_notes,
           workspace_root, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(task_id) DO UPDATE SET
           project_id = excluded.project_id,
           title = excluded.title,
@@ -797,6 +829,7 @@ export class CodotStore {
           artifacts_json = excluded.artifacts_json,
           evidence = excluded.evidence,
           risks = excluded.risks,
+          block_kind = excluded.block_kind,
           last_review_verdict = excluded.last_review_verdict,
           last_review_by = excluded.last_review_by,
           last_review_notes = excluded.last_review_notes,
@@ -822,6 +855,7 @@ export class CodotStore {
         JSON.stringify(t.artifacts || []),
         t.evidence || '',
         t.risks || '',
+        t.status === 'BLOCKED' ? (t.block_kind || null) : null,
         t.last_review_verdict || null,
         t.last_review_by || null,
         t.last_review_notes || null,
@@ -871,8 +905,10 @@ export class CodotStore {
     return { locks, conflicts };
   }
 
-  exportJsonl() {
-    const rows = this.db.prepare('SELECT * FROM messages ORDER BY seq ASC').all();
+  exportJsonl(projectId = null) {
+    const rows = projectId
+      ? this.db.prepare('SELECT * FROM messages WHERE project_id=? ORDER BY seq ASC').all(projectId)
+      : this.db.prepare('SELECT * FROM messages ORDER BY seq ASC').all();
     return rows.map((r) => JSON.stringify(hydrateMessage(r))).join('\n') + (rows.length ? '\n' : '');
   }
 
@@ -965,6 +1001,7 @@ function hydrateTask(row) {
     artifacts: safeParse(row.artifacts_json, []),
     evidence: row.evidence,
     risks: row.risks,
+    block_kind: row.block_kind,
     last_review_verdict: row.last_review_verdict,
     last_review_by: row.last_review_by,
     last_review_notes: row.last_review_notes,

@@ -1,23 +1,79 @@
+import crypto from 'node:crypto';
 import path from 'node:path';
 import { normalizeScopePath, pathsOverlap } from './store.mjs';
 
 const tags = [
-  ['qa','research','analysis','docs'],
-  ['code','python','assets','animation'],
-  ['backend','database','graphics','lighting'],
-  ['api','ai','gameplay','testing'],
-  ['ui','design','docs','environment'],
-  ['integration','build','performance','debug']
+  ['qa', 'research', 'analysis', 'docs'],
+  ['code', 'python', 'assets', 'animation'],
+  ['backend', 'database', 'graphics', 'lighting'],
+  ['api', 'ai', 'gameplay', 'testing'],
+  ['ui', 'design', 'docs', 'environment'],
+  ['integration', 'build', 'performance', 'debug'],
 ];
-const active = new Set(['ASSIGNED','RUNNING','REWORK']);
-const clamp = (v,d,min,max) => Number.isFinite(Number(v)) ? Math.max(min,Math.min(max,Math.round(Number(v)))) : d;
-const list = v => [...new Set((Array.isArray(v)?v:[]).map(x=>String(x).trim()).filter(Boolean))];
-const scope = t => t.allowed_paths.map(p=>normalizeScopePath(path.resolve(t.workspace_root,p.split('*')[0]||'.')));
+
+const TAG_SYNONYMS = {
+  qa: ['qa', 'audit', 'review', 'verify', 'check', '验收', '审核', '核对', '审查', '审计', '复验', '校验', '检查', '独立图像'],
+  research: ['research', 'survey', 'paper', '调研', '研究', '资料', '论文', '检索', '文献'],
+  analysis: ['analysis', 'metric', 'benchmark', '分析', '统计', '指标', '对比', '诊断', '评估'],
+  docs: ['docs', 'doc', 'readme', 'spec', 'charter', '文档', '说明', '宪章', '手册', '报告', '总结'],
+  code: ['code', 'implement', 'refactor', 'script', '代码', '实现', '模块', '重构', '脚本', '编程'],
+  python: ['python', 'pytest', 'numpy', 'pandas'],
+  assets: ['assets', 'asset', 'texture', 'material', 'mesh', 'model', '资产', '贴图', '材质', '模型', '纹理', '立绘', '资源', '武器', '人物'],
+  animation: ['animation', 'anim', 'rig', '动画', '动作', '骨骼', '换弹', '步行', '持枪'],
+  backend: ['backend', 'server', 'daemon', 'service', '后端', '服务', '守护'],
+  database: ['database', 'schema', 'sql', 'sqlite', 'db', '数据库', '表结构', '迁移', '查询'],
+  graphics: ['graphics', 'render', 'rendering', 'shader', 'visual', '画面', '渲染', '视觉', '着色器', '外观', '植被', '草皮', '立面', '道路', '路面', '地表', '地面'],
+  lighting: ['lighting', 'light', 'atmosphere', 'shadow', 'exposure', 'fog', '光照', '灯光', '大气', '阴影', '色调', '曝光', '雾'],
+  api: ['api', 'rest', 'sse', 'mcp', 'endpoint', '接口', '协议', '路由'],
+  ai: ['ai', 'agent', 'llm', 'prompt', 'scheduler', '代理', '调度', '智能体', '模型', '提示词'],
+  gameplay: ['gameplay', 'character', 'vehicle', 'level', '玩法', '角色', '步兵', '载具', '机动', '关卡', '手感', '掩体'],
+  testing: ['testing', 'test', 'e2e', 'smoke', 'regression', '测试', '单测', '冒烟', '回归', '验证', '实测'],
+  ui: ['ui', 'css', 'html', 'frontend', 'dashboard', 'layout', '界面', '前端', '看板', '仪表盘', '样式', '按钮', '布局'],
+  design: ['design', 'art', 'style', '设计', '美术', '构图', '配色', '造型'],
+  environment: ['environment', 'scene', 'world', 'terrain', '环境', '场景', '建筑', '战场', '机场', '盐港', '地形', '远景'],
+  integration: ['integration', 'integrate', 'merge', '集成', '合入', '联调', '整合', '接通', '汇总'],
+  build: ['build', 'package', 'compile', 'release', 'installer', '构建', '打包', '编译', '安装器', '发布', '实机', '短测', '出图'],
+  performance: ['performance', 'perf', 'fps', 'memory', 'latency', '性能', '优化', '帧率', '帧时', '开销', '内存', '耗时'],
+  debug: ['debug', 'fix', 'hotfix', 'bug', '调试', '排查', '修复', '热修', '报错', '阻塞'],
+};
+
+const EVIDENCE_BLOCK_RE = /(?:没有|无|暂无)\s*R\d+\s*(?:原生|实拍|实图)|原生图|原生帧|缺实证|缺少实机|实机证据|同机位|待\s*R\d+|unreal_runtime_unverified|awaiting.?evidence|missing.?runtime|native.?frame/i;
+const UNBLOCK_TAG_RE = /^(build|integration|capture|gpu|ue-build)$/i;
+
+const active = new Set(['ASSIGNED', 'RUNNING', 'REWORK']);
+const clamp = (v, d, min, max) => (Number.isFinite(Number(v)) ? Math.max(min, Math.min(max, Math.round(Number(v)))) : d);
+const list = (v) => {
+  if (!v) return [];
+  const raw = Array.isArray(v) ? v : String(v).split(/\r?\n|,/);
+  return [...new Set(raw.map((x) => String(x).trim()).filter(Boolean))];
+};
+const scope = (t) => (t.allowed_paths || []).map((p) => normalizeScopePath(path.resolve(t.workspace_root, p.split('*')[0] || '.')));
+
+export function classifyBlockKind(task) {
+  if (!task || task.status !== 'BLOCKED') return null;
+  if (task.block_kind === 'AWAITING_EVIDENCE' || task.block_kind === 'ERROR') return task.block_kind;
+  const hay = [task.risks || '', task.last_review_notes || '', task.evidence || ''].join('\n');
+  if (EVIDENCE_BLOCK_RE.test(hay)) return 'AWAITING_EVIDENCE';
+  return 'ERROR';
+}
+
+export function matchTagsScore(seatTags, text) {
+  const hay = String(text || '').toLowerCase();
+  let score = 0;
+  for (const tag of seatTags || []) {
+    const key = String(tag || '').toLowerCase();
+    const keywords = TAG_SYNONYMS[key] || [key];
+    if (keywords.some((kw) => kw && hay.includes(kw.toLowerCase()))) {
+      score += 1;
+    }
+  }
+  return score;
+}
 
 export class Pool {
   constructor(store) {
-    this.store=store;
-    this.db=store.db;
+    this.store = store;
+    this.db = store.db;
     this.db.exec(`CREATE TABLE IF NOT EXISTS pool_jobs (
       task_id TEXT PRIMARY KEY, revision INTEGER, request TEXT, queued_at INTEGER, reason TEXT
     )`);
@@ -25,130 +81,322 @@ export class Pool {
 
   atomic(fn) {
     this.db.exec('BEGIN IMMEDIATE');
-    try { const ret=fn(); this.db.exec('COMMIT'); return ret; }
-    catch(e) { this.db.exec('ROLLBACK'); throw e; }
+    try {
+      const ret = fn();
+      this.db.exec('COMMIT');
+      return ret;
+    } catch (e) {
+      this.db.exec('ROLLBACK');
+      throw e;
+    }
   }
 
   seats(tasks) {
-    const busy=new Set(tasks.filter(t=>active.has(t.status)).flatMap(t=>t.assignees));
-    const reviewing=new Set(tasks.filter(t=>t.status==='PENDING_REVIEW').map(t=>t.reviewer_id));
-    const counts=this.db.prepare(`SELECT j.value id,count(*) n,max(m.seq) last FROM messages m,
+    const busy = new Set(tasks.filter((t) => active.has(t.status)).flatMap((t) => t.assignees));
+    const reviewing = new Set(tasks.filter((t) => t.status === 'PENDING_REVIEW').map((t) => t.reviewer_id));
+    const counts = this.db.prepare(`SELECT j.value id, count(*) n, max(m.seq) last FROM messages m,
       json_each(m.recipients_json) j WHERE m.type='ASSIGN' GROUP BY j.value`).all();
-    return this.store.listAgents().filter(a=>['worker','reviewer'].includes(a.role)).map(a=>{
-      const profile=JSON.parse(this.store.getMeta('profile:'+a.id,'{}'));
-      const stats=counts.find(c=>c.id===a.id);
-      return {id:a.id,tags:profile.tags??tags[Number(a.slot)-1],max_difficulty:profile.max_difficulty??5,
-        free:!busy.has(a.id)&&!reviewing.has(a.id)&&!['OTHER','BLOCKED','CODOT'].includes(a.activity_scope)
-          && !['BUSY_OTHER','BLOCKED'].includes(a.status),
-        assignments:stats?.n||0,last:stats?.last||0};
+
+    // Recent 24h non-cancelled assignments prevent historical canceled spam from skewing fairness.
+    const recentCutoffIso = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
+    const recentCounts = this.db.prepare(`SELECT j.value id, count(*) n FROM messages m
+      LEFT JOIN tasks t ON t.task_id = m.task_id
+      , json_each(m.recipients_json) j
+      WHERE m.type='ASSIGN' AND m.timestamp >= ? AND COALESCE(t.status, '') != 'CANCELLED'
+      GROUP BY j.value`).all(recentCutoffIso);
+
+    return this.store.listAgents().filter((a) => ['worker', 'reviewer'].includes(a.role)).map((a) => {
+      const profile = JSON.parse(this.store.getMeta('profile:' + a.id, '{}'));
+      const stats = counts.find((c) => c.id === a.id);
+      const rStats = recentCounts.find((c) => c.id === a.id);
+      return {
+        id: a.id,
+        tags: profile.tags ?? tags[Number(a.slot) - 1],
+        max_difficulty: profile.max_difficulty ?? 5,
+        free: !busy.has(a.id)
+          && !reviewing.has(a.id)
+          && !['OTHER', 'BLOCKED', 'CODOT'].includes(a.activity_scope)
+          && !['BUSY_OTHER', 'BLOCKED'].includes(a.status),
+        assignments: stats?.n || 0,
+        recent_assignments: rStats?.n || 0,
+        last: stats?.last || 0,
+      };
     });
   }
 
-  profile(id,input) {
-    if (!this.seats([]).some(a=>a.id===id)) throw new Error('Unknown pool seat');
-    const prev=JSON.parse(this.store.getMeta('profile:'+id,'{}'));
-    if (Array.isArray(input.tags)) prev.tags=list(input.tags);
-    if (input.max_difficulty!=null) prev.max_difficulty=clamp(input.max_difficulty,5,1,5);
-    this.store.setMeta('profile:'+id,JSON.stringify(prev));
+  profile(id, input) {
+    if (!this.seats([]).some((a) => a.id === id)) throw new Error('Unknown pool seat');
+    const prev = JSON.parse(this.store.getMeta('profile:' + id, '{}'));
+    if (Array.isArray(input.tags)) prev.tags = list(input.tags);
+    if (input.max_difficulty != null) prev.max_difficulty = clamp(input.max_difficulty, 5, 1, 5);
+    this.store.setMeta('profile:' + id, JSON.stringify(prev));
+  }
+
+  requeue(task, review) {
+    const row = this.db.prepare('SELECT request FROM pool_jobs WHERE task_id=? AND revision=?')
+      .get(task.task_id, task.revision);
+    const original = row ? JSON.parse(row.request) :
+      this.store.listMessages({ taskId: task.task_id, type: 'ASSIGN', limit: 1 })[0];
+    if (!original || original.revision !== task.revision) throw new Error('Missing original assignment');
+    const notes = [review.notes || review.evidence, ...list(review.issues)].filter(Boolean).join('\n');
+    this.queue({
+      ...original, message_id: 'rework-' + crypto.randomUUID(), revision: task.revision + 1,
+      to: task.assignees, timestamp: new Date().toISOString(),
+      payload: { ...original.payload, supersedes: task.revision, rework_notes: notes,
+        base_objective: original.payload.base_objective || task.objective,
+        objective: [original.payload.base_objective || task.objective, notes].filter(Boolean).join('\n') },
+    });
   }
 
   queue(m) {
-    const p=m.payload;
-    const id=m.task_id;
-    const old=this.store.getTask(id);
+    const p = m.payload;
+    const id = m.task_id;
+    const old = this.store.getTask(id);
     if (this.db.prepare('SELECT 1 FROM messages WHERE message_id=?').get(m.message_id)) throw new Error('Duplicate message ID');
-    if (old && (m.project_id!==old.project_id||path.resolve(old.workspace_root)!==path.resolve(m.workspace_root)))
+    if (old && (m.project_id !== old.project_id || path.resolve(old.workspace_root) !== path.resolve(m.workspace_root))) {
       throw new Error('Task ID belongs to another workspace');
-    if (old && m.revision<=old.revision) throw new Error('Revision must increase');
-    if (old && active.has(old.status) && old.status!=='REWORK')
+    }
+    if (old && m.revision <= old.revision) throw new Error('Revision must increase');
+    if (old && active.has(old.status) && old.status !== 'REWORK') {
       throw new Error('Cancel active assignment before changing revision');
-    if (m.revision<1||!Number.isSafeInteger(m.revision)) throw new Error('Invalid revision');
-    if (m.to.includes('auto') && m.to.length>1) throw new Error('Use either auto or explicit seats');
-    if (m.to.includes('auto')) m.to=[];
-    if (m.to.some(id=>!this.seats([]).some(a=>a.id===id))) throw new Error('Unknown execution seat');
-    p.priority=clamp(p.priority,0,0,100);
-    p.difficulty=clamp(p.difficulty,3,1,5);
-    p.required_tags=list(p.required_tags);
-    p.depends_on=list(p.depends_on);
-    const seen=new Set();
-    const visit=dep=>{
-      if(dep===id) throw new Error('Cyclic dependency');
-      if(seen.has(dep)) return;
+    }
+    if (m.revision < 1 || !Number.isSafeInteger(m.revision)) throw new Error('Invalid revision');
+    if (m.to.includes('auto') && m.to.length > 1) throw new Error('Use either auto or explicit seats');
+    if (m.to.includes('auto')) m.to = [];
+    const seatIds = this.seats([]).map((a) => a.id);
+    if (m.to.some((sid) => !seatIds.includes(sid))) throw new Error('Unknown execution seat');
+    if (p.preferred_seat && !seatIds.includes(String(p.preferred_seat).trim())) {
+      throw new Error('Unknown preferred seat');
+    }
+
+    p.priority = clamp(p.priority, 0, 0, 100);
+    p.difficulty = clamp(p.difficulty, 3, 1, 5);
+    p.required_tags = list(p.required_tags);
+    p.depends_on = list(p.depends_on);
+    p.resource_locks = list(p.resource_locks).map((x) => x.toLowerCase());
+    p.supports = list(p.supports);
+    p.preferred_seat = p.preferred_seat ? String(p.preferred_seat).trim() : null;
+    p.pin_timeout_min = p.pin_timeout_min != null && Number.isFinite(Number(p.pin_timeout_min)) && Number(p.pin_timeout_min) > 0
+      ? Number(p.pin_timeout_min)
+      : 0;
+
+    const seen = new Set();
+    const visit = (dep) => {
+      if (dep === id) throw new Error('Cyclic dependency');
+      if (seen.has(dep)) return;
       seen.add(dep);
-      const job=this.db.prepare("SELECT request FROM pool_jobs WHERE task_id=?").get(dep);
-      if(job) {
-        const deps=JSON.parse(job.request).payload?.depends_on;
-        if(Array.isArray(deps)) deps.forEach(visit);
+      const job = this.db.prepare('SELECT request FROM pool_jobs WHERE task_id=?').get(dep);
+      if (job) {
+        const deps = JSON.parse(job.request).payload?.depends_on;
+        if (Array.isArray(deps)) deps.forEach(visit);
       }
     };
     p.depends_on.forEach(visit);
-    if(old) {
+    if (old) {
       this.db.prepare("UPDATE agents SET status='IDLE',activity_scope='IDLE',current_task_id=NULL,activity_label='',activity_project=NULL WHERE current_task_id=? AND activity_scope!='OTHER'").run(id);
     }
-    const now=new Date().toISOString();
-    this.store.upsertTask({...p,task_id:id,project_id:m.project_id,workspace_root:m.workspace_root,
-      revision:m.revision,status:'QUEUED',assignees:[],title:p.title||id,created_at:old?.created_at||now,updated_at:now});
+    const now = new Date().toISOString();
+    this.store.upsertTask({
+      ...p,
+      task_id: id,
+      project_id: m.project_id,
+      workspace_root: m.workspace_root,
+      revision: m.revision,
+      status: 'QUEUED',
+      assignees: [],
+      title: p.title || id,
+      created_at: old?.created_at || now,
+      updated_at: now,
+    });
     this.db.prepare('INSERT OR REPLACE INTO pool_jobs VALUES (?,?,?,?,?)')
-      .run(id,m.revision,JSON.stringify(m),Date.now(),'等待调度');
+      .run(id, m.revision, JSON.stringify(m), Date.now(), '等待调度');
   }
 
   snapshot() {
-    const tasks=this.store.listTasks();
-    const jobs=this.db.prepare(`SELECT p.task_id,p.reason,p.queued_at,t.status,p.request FROM pool_jobs p
+    const tasks = this.store.listTasks();
+    const jobs = this.db.prepare(`SELECT p.task_id,p.reason,p.queued_at,t.status,p.request FROM pool_jobs p
       JOIN tasks t ON p.task_id=t.task_id AND p.revision=t.revision WHERE t.status NOT IN ('DONE','CANCELLED')`).all()
-      .map(({request,...j})=>{
-        const {to,payload:p}=JSON.parse(request);
-        return {...j,pinned:to,priority:p.priority,difficulty:p.difficulty,required_tags:p.required_tags,depends_on:p.depends_on};
+      .map(({ request, ...j }) => {
+        const { to, payload: p } = JSON.parse(request);
+        return {
+          ...j,
+          pinned: to,
+          preferred_seat: p.preferred_seat || null,
+          pin_timeout_min: p.pin_timeout_min || 0,
+          priority: p.priority,
+          difficulty: p.difficulty,
+          required_tags: p.required_tags || [],
+          depends_on: p.depends_on || [],
+          resource_locks: p.resource_locks || [],
+          supports: list(p.supports),
+        };
       });
-    return {seats:this.seats(tasks),jobs,queue:jobs.filter(j=>j.status==='QUEUED')};
+    const awaitingEvidence = tasks.filter((t) => classifyBlockKind(t) === 'AWAITING_EVIDENCE').map((t) => t.task_id);
+    const errorBlocked = tasks.filter((t) => classifyBlockKind(t) === 'ERROR').map((t) => t.task_id);
+    return {
+      seats: this.seats(tasks),
+      jobs,
+      queue: jobs.filter((j) => j.status === 'QUEUED'),
+      awaiting_evidence: awaitingEvidence,
+      error_blocked: errorBlocked,
+    };
   }
 
   dispatch() {
     if (!this.store.isCodotEnabled()) return [];
-    const rows=this.db.prepare(`SELECT p.* FROM pool_jobs p JOIN tasks t USING(task_id)
+    const rows = this.db.prepare(`SELECT p.* FROM pool_jobs p JOIN tasks t USING(task_id)
       WHERE t.status='QUEUED' AND p.revision=t.revision ORDER BY p.queued_at,p.rowid`).all();
     if (!rows.length) return [];
-    const tasks=this.store.listTasks(), seats=this.seats(tasks), now=Date.now();
-    const byId=new Map(tasks.map(t=>[t.task_id,t]));
-    const locks=tasks.filter(t=>active.has(t.status)||['PENDING_REVIEW','PENDING_FINAL'].includes(t.status));
-    const ready=rows.map(row=>{
-      const m=JSON.parse(row.request), p=m.payload;
-      const support=byId.get(p.supports);
-      const boost=support?.status==='BLOCKED' && support.project_id===m.project_id ? 20 : 0;
-      return {m,p,score:p.priority+boost+Math.floor((now-row.queued_at)/60000)};
-    }).sort((a,b)=>b.score-a.score);
-    const out=[];
-    for (const {m,p,score} of ready) {
-      const task=byId.get(m.task_id);
-      const reason=text=>this.db.prepare('UPDATE pool_jobs SET reason=? WHERE task_id=? AND reason<>?').run(text,m.task_id,text);
-      const dep=p.depends_on.find(id=>byId.get(id)?.status!=='DONE');
-      if(dep){
-        reason(byId.has(dep) ? '等待依赖 '+dep : '依赖任务不存在 '+dep);
+
+    const tasks = this.store.listTasks();
+    const seats = this.seats(tasks);
+    const now = Date.now();
+    const byId = new Map(tasks.map((t) => [t.task_id, t]));
+    const activeLocks = tasks.filter((t) => active.has(t.status) || ['PENDING_REVIEW', 'PENDING_FINAL'].includes(t.status));
+
+    // Preload resource locks from active pool_jobs so build/capture mutual exclusion stays decoupled from allowed_paths.
+    const resourceLockOwners = new Map(); // lockName -> taskId
+    const lockRows = this.db.prepare(`SELECT p.task_id, p.request FROM pool_jobs p
+      JOIN tasks t ON t.task_id = p.task_id AND t.revision = p.revision
+      WHERE t.status IN ('ASSIGNED','RUNNING','REWORK','PENDING_REVIEW','PENDING_FINAL')`).all();
+    for (const lr of lockRows) {
+      try {
+        const locks = list(JSON.parse(lr.request).payload?.resource_locks).map((x) => x.toLowerCase());
+        for (const l of locks) {
+          if (!resourceLockOwners.has(l)) resourceLockOwners.set(l, lr.task_id);
+        }
+      } catch {
+        // ignore malformed history rows
+      }
+    }
+
+    const awaitingByProject = new Map();
+    for (const t of tasks) {
+      if (classifyBlockKind(t) === 'AWAITING_EVIDENCE') {
+        awaitingByProject.set(t.project_id, (awaitingByProject.get(t.project_id) || 0) + 1);
+      }
+    }
+
+    const ready = rows.map((row) => {
+      const m = JSON.parse(row.request);
+      const p = m.payload;
+      const supports = list(p.supports);
+      const blockedSupportedCount = supports.filter((sid) => {
+        const st = byId.get(sid);
+        return st?.status === 'BLOCKED' && st.project_id === m.project_id;
+      }).length;
+      const supportBoost = Math.min(40, blockedSupportedCount * 20);
+      const resLocks = list(p.resource_locks).map((x) => x.toLowerCase());
+      const reqTags = list(p.required_tags);
+      const isUnblocker = resLocks.some((l) => UNBLOCK_TAG_RE.test(l)) || reqTags.some((t) => UNBLOCK_TAG_RE.test(t));
+      const evidenceBoost = isUnblocker && (awaitingByProject.get(m.project_id) || 0) > 0 ? 15 : 0;
+      const waitMin = Math.floor((now - row.queued_at) / 60000);
+      return {
+        row,
+        m,
+        p,
+        resLocks,
+        score: (p.priority || 0) + supportBoost + evidenceBoost + waitMin,
+      };
+    }).sort((a, b) => b.score - a.score);
+
+    // Keep every feasible seat mask for the admitted priority prefix. A later
+    // specialist can move an earlier flexible job without displacing it.
+    const bit = a => 1 << seats.indexOf(a);
+    let plans = new Map([[0, { cost: 0, jobs: [] }]]);
+    for (const { m, p, resLocks, row, score } of ready) {
+      const task = byId.get(m.task_id);
+      const setReason = (text) => this.db.prepare('UPDATE pool_jobs SET reason=? WHERE task_id=? AND reason<>?').run(text, m.task_id, text);
+
+      const dep = (p.depends_on || []).find((id) => byId.get(id)?.status !== 'DONE');
+      if (dep) {
+        setReason(byId.has(dep) ? '等待依赖 ' + dep : '依赖任务不存在 ' + dep);
         continue;
       }
-      const collision=locks.find(t=>scope(t).some(x=>scope(task).some(y=>pathsOverlap(x,y))));
-      if(collision){reason('写入范围冲突 '+collision.task_id);continue;}
-      const eligible=seats.filter(a=>a.max_difficulty>=p.difficulty && p.required_tags.every(tag=>a.tags.includes(tag)));
-      const match=a=>a.tags.filter(tag=>(p.title+' '+p.objective).toLowerCase().includes(tag)).length;
-      const free=eligible.filter(a=>a.free).sort((a,b)=>
-        match(b)-match(a)||a.assignments-b.assignments||a.last-b.last||a.id.localeCompare(b.id));
-      const chosen=m.to.length?m.to.map(id=>seats.find(a=>a.id===id)):[free[0]];
-      if(m.to.length && chosen.some(a=>!eligible.includes(a))){
-        reason('指定席位技能或难度不匹配');continue;
+
+      const pathCollision = activeLocks.find((t) => scope(t).some((x) => scope(task).some((y) => pathsOverlap(x, y))));
+      if (pathCollision) {
+        setReason('写入范围冲突 ' + pathCollision.task_id);
+        continue;
       }
-      if (!chosen.every(a=>a?.free)) {
-        reason(m.to.length?'等待指定席位 '+m.to.join(', '):eligible.length?'等待空闲席位':'技能或难度不匹配');continue;
+
+      const busyLock = resLocks.find((l) => resourceLockOwners.has(l) && resourceLockOwners.get(l) !== m.task_id);
+      if (busyLock) {
+        setReason(`等待资源锁 ${busyLock}（占用：${resourceLockOwners.get(busyLock)}）`);
+        continue;
       }
-      const pin=m.to.length>0;
-      m.to=chosen.map(a=>a.id);
-      m.timestamp=new Date().toISOString();
-      const detail=(pin?'指定':'自动')+' · '+m.to.join(', ')+' · 优先分 '+score+' · 难度 '+p.difficulty+
-        (p.required_tags.length?' · '+p.required_tags.join(', '):'');
-      reason(detail);
-      const r=this.store.insertMessage(m,'pool');
-      if(r.duplicate) throw new Error('Duplicate dispatch');
-      chosen.forEach(a=>a.free=false);
-      locks.push(r.task);
+
+      const eligible = seats.filter((a) => a.max_difficulty >= p.difficulty && (p.required_tags || []).every((tag) => a.tags.includes(tag)));
+      const text = `${p.title || ''} ${p.objective || ''}`;
+      const match = (a) => matchTagsScore(a.tags, text);
+      const free = eligible.filter((a) => a.free).sort((a, b) => (
+        match(b) - match(a)
+        || a.recent_assignments - b.recent_assignments
+        || a.assignments - b.assignments
+        || a.last - b.last
+        || a.id.localeCompare(b.id)
+      ));
+
+      const pins = m.to.map(id => seats.find(a => a.id === id));
+      const pref = eligible.find(a => a.id === p.preferred_seat);
+      const timeout = p.pin_timeout_min || 0;
+      const expired = timeout > 0 && now - row.queued_at >= timeout * 60000;
+      if (pins.some(a => !eligible.includes(a))) {
+        setReason('指定席位技能或难度不匹配');
+        continue;
+      }
+      const required = pins.length || 1;
+      const options = [];
+      const collect = (start, chosen) => {
+        if (chosen.length === required) {
+          const exact = pins.length && pins.every(a => chosen.includes(a));
+          if (pins.length && !exact && !expired) return;
+          if (!pins.length && pref && timeout && !expired && !chosen.includes(pref)) return;
+          const modeLabel = exact ? '指定' : pins.length ? `原指定 ${m.to.join(',')} 超时${timeout}m改派`
+            : pref ? (chosen.includes(pref) ? '偏好命中' : '偏好改派') : '自动';
+          const cost = chosen.reduce((n,a) => n + free.indexOf(a) +
+            (pins.length && !pins.includes(a) ? 100 : 0), 0) + (pref && !chosen.includes(pref) ? 10 : 0);
+          options.push({ chosen: exact ? pins : chosen, modeLabel, cost,
+            mask: chosen.reduce((mask,a) => mask | bit(a), 0) });
+          return;
+        }
+        for (let i=start; i<free.length; i++) collect(i+1, [...chosen, free[i]]);
+      };
+      collect(0, []);
+      const next = new Map();
+      for (const [mask, plan] of plans) {
+        for (const option of options) {
+          if (mask & option.mask) continue;
+          const combined = mask | option.mask;
+          const cost = plan.cost + option.cost;
+          if (cost >= (next.get(combined)?.cost ?? Infinity)) continue;
+          next.set(combined, { cost, jobs: [...plan.jobs, { m,p,resLocks,score,match,setReason,...option }] });
+        }
+      }
+      if (!next.size) {
+        setReason(pins.length && !expired ? '等待指定席位 ' + m.to.join(', ')
+          : pref && timeout && !expired ? '等待偏好席位 ' + pref.id
+          : eligible.length < required ? '技能或难度不匹配' : '等待空闲席位 ' + required);
+        continue;
+      }
+      plans = next;
+      resLocks.forEach(l => resourceLockOwners.set(l, m.task_id));
+      activeLocks.push(task);
+    }
+    const out = [];
+    const best = [...plans.values()].sort((a,b) => a.cost - b.cost)[0];
+    for (const { m,p,resLocks,score,match,setReason,chosen,modeLabel } of best.jobs) {
+      const bestMatch = chosen.length === 1 ? match(chosen[0]) : 0;
+      m.to = chosen.map((a) => a.id);
+      m.timestamp = new Date().toISOString();
+      const detail = `${modeLabel} · ${m.to.join(', ')} · 优先分 ${score} · 难度 ${p.difficulty}`
+        + (bestMatch > 0 ? ` · 匹配+${bestMatch}` : '')
+        + (resLocks.length ? ` · 锁:${resLocks.join(',')}` : '')
+        + ((p.required_tags || []).length ? ` · ${p.required_tags.join(', ')}` : '');
+      setReason(detail);
+
+      const r = this.store.insertMessage(m, 'pool');
+      if (r.duplicate) throw new Error('Duplicate dispatch');
       out.push(r);
     }
     return out;
