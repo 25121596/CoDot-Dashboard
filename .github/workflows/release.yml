@@ -20,7 +20,9 @@ jobs:
         with:
           node-version: "24"
       - name: Run tests
-        run: npm test
+        run: |
+          npm test
+          node --test extras/worker/worker.test.mjs
 
   build-windows:
     needs: test
@@ -28,10 +30,23 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+      - name: Setup Node.js for installer validation
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24.18.0"
       - name: Build CoDot.exe, universal zip, and CoDot-Setup installer
         shell: pwsh
         run: |
+          $version = (Get-Content package.json -Raw | ConvertFrom-Json).version
+          if ($env:GITHUB_REF_TYPE -eq 'tag' -and $env:GITHUB_REF_NAME -ne "v$version") { throw "Version and tag must match" }
+          if (!(Get-Content README.md -Raw).Contains("CoDot-Dashboard/releases/latest")) { throw "Fix stable release link" }
+          $notes = Get-Content ".github/releases/v$version.md" -Raw -ErrorAction Stop
+          if (!$notes.Contains("releases/download/v$version/CoDot-Setup-v$version.exe")) { throw "Fix Windows download URL in release notes" }
           ./scripts/build-installer.ps1
+          powershell.exe -NoProfile -ExecutionPolicy Bypass -File tests/windows-first-run.ps1
+          if ($LASTEXITCODE -ne 0) { throw "Installer validation failed" }
+          powershell.exe -NoProfile -ExecutionPolicy Bypass -File tests/tray-review.ps1
+          if ($LASTEXITCODE -ne 0) { throw "Review reminder validation failed" }
           New-Item -ItemType Directory -Force -Path dist/upload | Out-Null
           Copy-Item dist/CoDot-Setup-v*.exe dist/upload/
           Copy-Item dist/codot-v*-universal.zip dist/upload/

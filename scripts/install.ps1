@@ -60,12 +60,13 @@ try {
   }
 
   # Stop running tray & serve daemon from InstallDir before updating (never wipe InstallDir blindly)
-  Get-Process -Name "CoDot" -ErrorAction SilentlyContinue | ForEach-Object {
+  Get-Process -Name "CoDot" -ErrorAction SilentlyContinue |
+    Where-Object { $_.Path -eq (Join-Path $InstallDir 'dist\CoDot.exe') } | ForEach-Object {
     try { Stop-Process -Id $_.Id -Force -ErrorAction SilentlyContinue } catch {}
   }
-  $escapedDir = [regex]::Escape($InstallDir.TrimEnd('\'))
+  $escapedDir = [regex]::Escape((Join-Path $InstallDir 'src\cli.mjs'))
   Get-CimInstance Win32_Process -Filter "Name='node.exe'" -ErrorAction SilentlyContinue |
-    Where-Object { $_.CommandLine -and $_.CommandLine -match $escapedDir -and $_.CommandLine -match 'cli\.mjs\s+serve' } |
+    Where-Object { $_.CommandLine -and $_.CommandLine -match ('(?:^|\s)"?' + $escapedDir + '"?\s+serve(?:\s|$)') } |
     ForEach-Object {
       try { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue } catch {}
     }
@@ -139,7 +140,10 @@ try {
   }
 
   # Auto-configure Codex MCP safely (never overwrites existing manual [mcp_servers.codot])
-  node (Join-Path $InstallDir "src\cli.mjs") mcp-install
+  $nodePath = (Get-Command node.exe -ErrorAction Stop).Source
+  [IO.File]::WriteAllText((Join-Path $InstallDir "node-path.txt"), $nodePath)
+  & $nodePath (Join-Path $InstallDir "src\cli.mjs") mcp-install
+  if ($LASTEXITCODE -ne 0) { throw "MCP setup failed. Open Quick Start to check the configuration." }
 
   $pluginScript = Join-Path $InstallDir "scripts\install-codex-plugin.ps1"
   if (Test-Path $pluginScript) {

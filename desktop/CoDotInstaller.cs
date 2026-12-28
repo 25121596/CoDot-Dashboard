@@ -1,6 +1,9 @@
 using System;
 using System.Diagnostics;
 using System.IO;
+using System.Net;
+using System.Security.Cryptography;
+using System.Text;
 using System.IO.Compression;
 using System.Reflection;
 using System.Runtime.InteropServices;
@@ -37,48 +40,29 @@ namespace CoDotInstaller
                 "codot"
             );
 
+            string node = FindRuntime(installDir);
             if (!silent)
             {
-                DialogResult confirm = MessageBox.Show(
-                    "即将安装 CoDot Dashboard v" + Version + "：\n\n"
-                    + "• 安装路径：" + installDir + "\n"
-                    + "• 自动创建桌面与开始菜单快捷方式\n"
-                    + "• 自动安全配置 Codex MCP（若尚未配置，会先备份 config.toml）\n"
-                    + "• 首次启动自动注入 v" + Version + " 宪章\n\n"
-                    + "说明：休眠状态下唤醒 Dot 仍需你本机已配置的轻量唤醒邮件（[CoDot][WAKE]）。\n\n是否继续安装？",
-                    "CoDot Dashboard 一键安装",
-                    MessageBoxButtons.YesNo,
-                    MessageBoxIcon.Information
-                );
-                if (confirm != DialogResult.Yes) return 0;
+                string runtime = node == null
+                    ? "未找到兼容的 Node.js。将从 nodejs.org 下载并校验专用运行文件，仅供 CoDot 使用。\n"
+                    : "已找到可用的 Node.js，无需下载运行环境。\n";
+                if (MessageBox.Show("安装 CoDot Dashboard v" + Version + " 到\n" + installDir + "\n\n"
+                    + runtime + "将创建快捷方式并配置 Codex。已有手动配置会保留。\n"
+                    + "安装后自动打开本地看板。继续安装？", "CoDot Dashboard",
+                    MessageBoxButtons.YesNo, MessageBoxIcon.Information) != DialogResult.Yes) return 0;
             }
-
-            string detectedNode;
-            if (!CheckNodeInstalled(out detectedNode))
-            {
-                if (!silent)
-                {
-                    string foundText = string.IsNullOrEmpty(detectedNode)
-                        ? "未检测到 Node.js"
-                        : "当前检测到 Node.js " + detectedNode + "，版本过低";
-                    DialogResult openNode = MessageBox.Show(
-                        foundText + "（需要 Node.js >= 22.13，推荐 Node 24 LTS）。\n是否打开 Node.js 官网下载页面？",
-                        "缺少或版本过低的 Node.js",
-                        MessageBoxButtons.YesNo,
-                        MessageBoxIcon.Warning
-                    );
-                    if (openNode == DialogResult.Yes)
-                    {
-                        Process.Start(new ProcessStartInfo { FileName = "https://nodejs.org/", UseShellExecute = true });
-                    }
-                }
-                return 2;
-            }
+            else if (node == null) return 2; // Never initiate a download in silent mode.
 
             string tmpDir = Path.Combine(Path.GetTempPath(), "codot-setup-" + Guid.NewGuid().ToString("N"));
             try
             {
                 Directory.CreateDirectory(tmpDir);
+                string stagedNode = null;
+                if (node == null)
+                {
+                    stagedNode = Path.Combine(tmpDir, "node.exe");
+                    DownloadRuntime(stagedNode);
+                }
                 string zipPath = Path.Combine(tmpDir, PayloadResourceName);
 
                 Assembly asm = Assembly.GetExecutingAssembly();
@@ -105,6 +89,14 @@ namespace CoDotInstaller
                 }
                 Directory.CreateDirectory(installDir);
                 CopyDirectory(sourceRoot, installDir);
+                if (stagedNode != null)
+                {
+                    string runtimeDir = Directory.CreateDirectory(Path.Combine(installDir,"runtime")).FullName;
+                    node = Path.Combine(runtimeDir, "node.exe");
+                    File.Copy(stagedNode, node, true);
+                }
+                File.WriteAllText(Path.Combine(installDir, "node-path.txt"), node);
+
 
                 // Create CLI shim & add to User PATH (preserving REG_EXPAND_SZ)
                 string binDir = Path.Combine(installDir, "bin");
@@ -112,7 +104,7 @@ namespace CoDotInstaller
                 string cliMjs = Path.Combine(installDir, "src", "cli.mjs");
                 File.WriteAllText(
                     Path.Combine(binDir, "codot.cmd"),
-                    "@echo off\r\nnode \"" + cliMjs + "\" %*\r\n"
+                    "@echo off\r\nsetlocal\r\nset \"CODOT_NODE=node\"\r\nif exist \"%~dp0..\\runtime\\node.exe\" set \"CODOT_NODE=%~dp0..\\runtime\\node.exe\"\r\n\"%CODOT_NODE%\" \"%~dp0..\\src\\cli.mjs\" %*\r\n"
                 );
                 EnsureUserPath(binDir);
 
@@ -142,13 +134,15 @@ namespace CoDotInstaller
                 RegisterUninstaller(installDir, trayExe);
 
                 // Auto-configure Codex MCP safely (backs up config.toml; never overwrites manual [mcp_servers.codot])
-                string mcpMsg = RunNodeCli(cliMjs, "mcp-install");
+                Directory.SetCurrentDirectory(installDir);
+                bool configured = RunNodeCli(node, cliMjs, "mcp-install");
 
                 // Stage Codex native plugin without touching existing personal charter
                 string pluginScript = Path.Combine(installDir, "scripts", "install-codex-plugin.ps1");
+                bool staged = false;
                 if (File.Exists(pluginScript))
                 {
-                    RunHidden("powershell", "-NoProfile -ExecutionPolicy Bypass -File \"" + pluginScript + "\"");
+                    staged = RunHidden(Path.Combine(Environment.SystemDirectory, @"WindowsPowerShell\v1.0\powershell.exe"), "-NoProfile -ExecutionPolicy Bypass -File \"" + pluginScript + "\"");
                 }
 
                 // Launch CoDot tray app (auto-injects charter & opens dashboard)
@@ -157,20 +151,17 @@ namespace CoDotInstaller
                     Process.Start(new ProcessStartInfo { FileName = trayExe, WorkingDirectory = installDir, UseShellExecute = true });
                 }
 
-                if (!silent)
+                if (!configured || !staged)
                 {
-                    MessageBox.Show(
-                        "CoDot Dashboard v" + Version + " 安装完成！\n\n"
-                        + "• 桌面快捷方式：CoDot Dashboard\n"
-                        + "• MCP 配置：" + (string.IsNullOrWhiteSpace(mcpMsg) ? "已完成自动检测/配置" : mcpMsg.Trim()) + "\n"
-                        + "• 若 Codex 正在运行，重启 Codex 即可加载 codot MCP 工具。",
-                        "安装完成",
-                        MessageBoxButtons.OK,
-                        MessageBoxIcon.Information
-                    );
+                    if (!silent) MessageBox.Show("看板已安装。\n"
+                        + (!configured ? "Codex 配置未完成，请在看板中点「快速开始」重试。\n" : "")
+                        + (!staged ? "可选插件未暂存，仍可使用 MCP 接入。" : ""),
+                        "CoDot 接入提示", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                    if (!configured) return 3;
                 }
                 return 0;
             }
+            catch (OperationCanceledException) { return 2; }
             catch (Exception ex)
             {
                 if (!silent)
@@ -185,36 +176,78 @@ namespace CoDotInstaller
             }
         }
 
-        private static bool CheckNodeInstalled(out string versionText)
+        private static bool Compatible(string file)
         {
-            versionText = "";
-            try
+            if (!File.Exists(file)) return false;
+            return RunHidden(file, "-e \"require('node:sqlite'); const [a,b]=process.versions.node.split('.').map(Number);process.exit(a>22||a===22&&b>=13?0:1)\"");
+        }
+
+        private static string FindRuntime(string installDir)
+        {
+            string local = Path.Combine(installDir, "runtime", "node.exe");
+            if (Compatible(local)) return local;
+            foreach (string raw in (Environment.GetEnvironmentVariable("PATH") ?? "").Split(';'))
             {
-                var psi = new ProcessStartInfo
+                try
                 {
-                    FileName = "node",
-                    Arguments = "-v",
-                    CreateNoWindow = true,
-                    UseShellExecute = false,
-                    RedirectStandardOutput = true,
-                };
-                using (Process p = Process.Start(psi))
-                {
-                    string outText = p.StandardOutput.ReadToEnd().Trim();
-                    p.WaitForExit(3000);
-                    versionText = outText;
-                    if (p.ExitCode != 0) return false;
-                    Match m = Regex.Match(outText, @"^v(\d+)\.(\d+)");
-                    if (!m.Success) return false;
-                    int major = int.Parse(m.Groups[1].Value);
-                    int minor = int.Parse(m.Groups[2].Value);
-                    return major > 22 || (major == 22 && minor >= 13);
+                    string dir = raw.Trim().Trim('"');
+                    if (!Path.IsPathRooted(dir)) continue;
+                    string file = Path.Combine(dir, "node.exe");
+                    if (Compatible(file)) return file;
                 }
+                catch { }
             }
-            catch
+            return null;
+        }
+
+        private static void VerifyRuntime(string file, bool arm)
+        {
+            string expected = arm
+                ? "c7225670c3f477778e18c43a55867f7a0d76468221245e5981ab80eb953c8102"
+                : "9a4eb5f1c29c6a2e93852ead46b999e284a6a5ca8bab4d4e241d587d025a52de";
+            using (var sha = SHA256.Create())
+            using (var input = File.OpenRead(file))
             {
-                return false;
+                string hash = BitConverter.ToString(sha.ComputeHash(input)).Replace("-", "").ToLowerInvariant();
+                if (hash != expected) throw new InvalidDataException("Node.js 文件校验失败，已停止安装。");
             }
+        }
+
+        private static void DownloadRuntime(string file)
+        {
+            if (!Environment.Is64BitOperatingSystem) throw new PlatformNotSupportedException("自动补齐运行环境需要 64 位 Windows。");
+            bool arm = (Environment.GetEnvironmentVariable("PROCESSOR_ARCHITEW6432")
+                ?? Environment.GetEnvironmentVariable("PROCESSOR_ARCHITECTURE")) == "ARM64";
+            string url = "https://nodejs.org/dist/v24.18.0/win-" + (arm ? "arm64" : "x64") + "/node.exe";
+            ServicePointManager.SecurityProtocol |= SecurityProtocolType.Tls12;
+            using (var progress = new Form { Text = "CoDot · 准备运行环境", Width = 400, Height = 125,
+                StartPosition = FormStartPosition.CenterScreen, FormBorderStyle = FormBorderStyle.FixedDialog,
+                MaximizeBox = false, MinimizeBox = false })
+            using (var client = new WebClient())
+            {
+                var bar = new ProgressBar { Dock = DockStyle.Bottom, Height = 18 };
+                var label = new Label { Dock = DockStyle.Fill, TextAlign = System.Drawing.ContentAlignment.MiddleCenter,
+                    Text = "正在连接 nodejs.org…" };
+                progress.Controls.Add(label);
+                progress.Controls.Add(bar);
+                Exception failure = null;
+                bool completed = false;
+                client.DownloadProgressChanged += (sender,e) => {
+                    bar.Value = Math.Max(0, Math.Min(100, e.ProgressPercentage));
+                    label.Text = "正在下载 CoDot 专用 Node.js · " + (e.BytesReceived / 1048576) + " MB";
+                };
+                client.DownloadFileCompleted += (sender,e) => {
+                    failure = e.Error;
+                    completed = !e.Cancelled && failure == null;
+                    progress.Close();
+                };
+                progress.Shown += (sender,e) => client.DownloadFileAsync(new Uri(url),file);
+                progress.ShowDialog();
+                if (failure != null) throw new IOException("下载失败。请检查网络后重试，或安装 Node.js 24 后再运行安装器。\n"+failure.Message);
+                if (!completed) { client.CancelAsync(); throw new OperationCanceledException(); }
+            }
+            VerifyRuntime(file,arm);
+            if (!Compatible(file)) throw new InvalidDataException("运行环境自检失败，未修改现有安装。");
         }
 
         private static void StopExistingCoDotProcesses(string installDir)
@@ -223,7 +256,12 @@ namespace CoDotInstaller
             {
                 foreach (Process p in Process.GetProcessesByName("CoDot"))
                 {
-                    try { p.Kill(); p.WaitForExit(2000); } catch { }
+                    try
+                    {
+                        if (String.Equals(p.MainModule.FileName, Path.Combine(installDir,"dist","CoDot.exe"), StringComparison.OrdinalIgnoreCase))
+                        { p.Kill(); p.WaitForExit(3000); }
+                    }
+                    catch { }
                 }
             }
             catch { }
@@ -231,42 +269,22 @@ namespace CoDotInstaller
             // Stop any running node.exe daemon serving from this CoDot installation
             try
             {
-                string escapedDir = installDir.Replace("'", "''");
+                string cli = Path.Combine(installDir,"src","cli.mjs");
+                string pattern = @"(?:^|\s)""?" + Regex.Escape(cli) + @"""?\s+serve(?:\s|$)";
                 string ps = "Get-CimInstance Win32_Process -Filter \"Name='node.exe'\" | "
-                    + "Where-Object { $_.CommandLine -like '*" + escapedDir + "*' -and $_.CommandLine -match 'cli\\.mjs\\s+serve' } | "
+                    + "Where-Object { $_.CommandLine -match '" + pattern.Replace("'","''") + "' } | "
                     + "ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }";
-                RunHidden("powershell", "-NoProfile -Command \"" + ps.Replace("\"", "\\\"") + "\"");
+                RunHidden(Path.Combine(Environment.SystemDirectory, @"WindowsPowerShell\v1.0\powershell.exe"), "-NoProfile -EncodedCommand " + Convert.ToBase64String(Encoding.Unicode.GetBytes(ps)));
             }
             catch { }
         }
 
-        private static string RunNodeCli(string cliMjs, string arg)
+        private static bool RunNodeCli(string node, string cliMjs, string arg)
         {
-            try
-            {
-                var psi = new ProcessStartInfo
-                {
-                    FileName = "node",
-                    Arguments = "\"" + cliMjs + "\" " + arg,
-                    CreateNoWindow = true,
-                    UseShellExecute = false,
-                    RedirectStandardOutput = true,
-                    RedirectStandardError = true,
-                };
-                using (Process p = Process.Start(psi))
-                {
-                    string output = p.StandardOutput.ReadToEnd();
-                    p.WaitForExit(5000);
-                    return output;
-                }
-            }
-            catch
-            {
-                return "";
-            }
+            return RunHidden(node, "\"" + cliMjs + "\" " + arg);
         }
 
-        private static void RunHidden(string fileName, string arguments)
+        private static bool RunHidden(string fileName, string arguments)
         {
             try
             {
@@ -279,10 +297,11 @@ namespace CoDotInstaller
                 };
                 using (Process p = Process.Start(psi))
                 {
-                    p.WaitForExit(8000);
+                    if (!p.WaitForExit(15000)) { p.Kill(); return false; }
+                    return p.ExitCode == 0;
                 }
             }
-            catch { }
+            catch { return false; }
         }
 
         private static string FindSourceRoot(string extractDir)

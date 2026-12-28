@@ -381,7 +381,7 @@ if [ "$INSTALL_PLUGIN" -eq 1 ] && [ -d "$INSTALL_DIR/codex-plugin" ]; then
     cp -R "$INSTALL_DIR/codex-plugin"/. "$PLUGIN_DIR"/
     "$NODE_BIN" -e "
 const fs=require('fs'), path=require('path');
-const out={mcpServers:{codot:{command:'node',args:[path.join(process.argv[1],'src','cli.mjs'),'mcp'],env:{CODOT_DATA_DIR:process.argv[2],CODOT_PORT:process.argv[3]}}}};
+const out={mcpServers:{codot:{command:process.execPath,args:[path.join(process.argv[1],'src','cli.mjs'),'mcp'],env:{CODOT_DATA_DIR:process.argv[2],CODOT_PORT:process.argv[3]}}}};
 fs.writeFileSync(path.join(process.argv[4],'.mcp.json'), JSON.stringify(out,null,2)+'\n', 'utf8');
 " "$INSTALL_DIR" "$DATA_DIR" "$PORT" "$PLUGIN_DIR"
     echo "CoDot Codex plugin staged at: $PLUGIN_DIR"

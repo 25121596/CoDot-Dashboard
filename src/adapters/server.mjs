@@ -25,10 +25,26 @@ export function createCodotServer(config, service) {
   const sseClients = new Set();
 
   const broadcast = (evt) => {
-    const chunk = `event: ${evt.kind || 'message'}\ndata: ${JSON.stringify(evt)}\n\n`;
+    if(!sseClients.size)return;
+    let full,compact;
+    const encode=data=>`event: ${evt.kind || 'message'}\ndata: ${JSON.stringify(data)}\n\n`;
     for (const res of sseClients) {
       try {
-        res.write(chunk);
+        if(res.writableLength>1024*1024){
+          // EventSource reconnects and re-reads current state. Never grow a
+          // queue of full results for a stalled dashboard.
+          sseClients.delete(res);
+          res.destroy();
+          continue;
+        }
+        if(res.compact && evt.kind==='message' && evt.message){
+          if(!compact){
+            const {project_id,task_id,revision,type,to,payload={}}=evt.message;
+            compact=encode({kind:'message',seq:evt.seq,message:{project_id,task_id,revision,type,to,
+              payload:{seat:payload.seat,summary:String(payload.summary||'').slice(0,220)}}});
+          }
+          res.write(compact);
+        }else res.write(full??=encode(evt));
       } catch {
         sseClients.delete(res);
       }
@@ -60,6 +76,7 @@ export function createCodotServer(config, service) {
           service: 'codot-dashboard',
           codot_enabled: service.store.isCodotEnabled(),
           latest_seq: service.store.getLatestSeq(),
+          ...(req.headers.authorization&&isAuthorized(req,url,config.token)?service.reviews.tray():{}),
         });
       }
 
@@ -110,9 +127,38 @@ export function createCodotServer(config, service) {
 }
 
 async function handleApi(req, res, url, pathname, config, service, sseClients) {
+  if (req.method==='GET' && pathname==='/api/insights') {
+    return sendJson(res,200,service.insights(url.searchParams.get('project_id')));
+  }
+  const runtimeRoutes=new Map([
+    ['/api/connect',b=>service.connectProject(b)],
+    ['/api/brief',b=>service.runtime.brief(b)],
+    ['/api/checkpoint',b=>service.runtime.checkpoint(b)],
+    ['/api/pulse',b=>service.runtime.pulse(b)],
+    ['/api/recover',b=>service.runtime.recover(b)],
+    ['/api/evidence',b=>service.ledger.audit(b.project_id,b.file)],
+    ['/api/reuse',b=>service.runtime.reuse(b)],
+    ['/api/detail',b=>{
+      const t=service.store.getTask(b.task_id);
+      if(!t)throw Error('Unknown task');
+      const recent=service.store.listMessages({taskId:t.task_id,limit:6});
+      // Reminders and reroutes must not evict this revision's full proof.
+      const pinned=service.store.db.prepare(`SELECT MAX(seq) seq FROM messages
+        WHERE task_id=? AND revision=? AND (type='RESULT' OR (type='REVIEW' AND sender!='commander'))
+        GROUP BY type ORDER BY seq DESC`).all(t.task_id,t.revision);
+      for(const {seq} of pinned)if(!recent.some(m=>m.seq===seq))recent.push(service.store.firstEvent(seq-1));
+      return {task:t,inputs:service.ledger.get(t.task_id,t.revision)?.manifest.inputs,
+        assignment:service.ledger.assigned(t.task_id,t.revision),recent};
+    }],
+  ]);
+  if(req.method==='POST'&&runtimeRoutes.has(pathname)){
+    const body=await readJsonBody(req);
+    try{return sendJson(res,200,runtimeRoutes.get(pathname)(body))}
+    catch(e){return sendJson(res,400,{error:'INVALID_REQUEST',message:e.message})}
+  }
   if (pathname === '/api/state' && req.method === 'GET') {
     return sendJson(res, 200, {
-      ...service.getState(url.searchParams.get('project_id')),
+      ...service.getState(url.searchParams.get('project_id'),url.searchParams.get('view')),
       token_hint: `Stored in ${config.tokenPath}`,
       mcp_config: buildMcpSnippet(config),
     });
@@ -125,6 +171,7 @@ async function handleApi(req, res, url, pathname, config, service, sseClients) {
       Connection: 'keep-alive',
     });
     res.write(`event: ready\ndata: ${JSON.stringify({ latest_seq: service.store.getLatestSeq() })}\n\n`);
+    res.compact=url.searchParams.get('compact')==='1';
     sseClients.add(res);
     req.on('close', () => {
       sseClients.delete(res);
@@ -132,11 +179,19 @@ async function handleApi(req, res, url, pathname, config, service, sseClients) {
     return;
   }
 
+  if(pathname==='/api/review_inbox'&&req.method==='POST'){
+    const controller=new AbortController();
+    res.once('close',()=>controller.abort());
+    const page=await service.reviewInbox(await readJsonBody(req),controller.signal);
+    if(!res.destroyed)sendJson(res,200,page);
+    return;
+  }
+
   if (pathname === '/api/standby' && req.method === 'GET') {
     const q = url.searchParams;
     const controller = new AbortController();
     res.once('close', () => controller.abort());
-    const data = await service.standby(q.get('seat'),q.get('after_seq'),q.get('timeout_ms'),controller.signal);
+    const data = await service.standby(q.get('seat'),q.get('after_seq'),q.get('timeout_ms'),controller.signal,q.get('max_events')??1,q.get('claim_review')==='1');
     if (!res.destroyed) sendJson(res,200,data);
     return;
   }
@@ -147,7 +202,10 @@ async function handleApi(req, res, url, pathname, config, service, sseClients) {
     const typesParam = url.searchParams.get('types') || '';
     const types = typesParam ? typesParam.split(',').map((s) => s.trim()).filter(Boolean) : null;
     const timeoutMs = Number(url.searchParams.get('timeout_ms') || 25000);
-    const result = await service.waitForEvent({ afterSeq, taskId, types, timeoutMs, recipient:url.searchParams.get('recipient') });
+    const controller=new AbortController();
+    res.once('close',()=>controller.abort());
+    const result = await service.waitForEvent({ afterSeq, taskId, types, timeoutMs, recipient:url.searchParams.get('recipient'),signal:controller.signal });
+    if(res.destroyed)return;
     result.next_seq = result.message?.seq ?? result.latest_seq;
     if (url.searchParams.get('compact') === '1' && result.message) {
       const {seq,task_id,revision,type,from,payload} = result.message;
@@ -268,7 +326,7 @@ async function handleApi(req, res, url, pathname, config, service, sseClients) {
 
   if (pathname === '/api/messages' && req.method === 'POST') {
     const body = await readJsonBody(req);
-    const result = service.sendMessage(body, body.source || 'api');
+    const result = service.sendMessage(body, body.source==='cache'?'api':body.source || 'api');
     return sendJson(res, result.duplicate ? 200 : 201, result);
   }
 
@@ -276,7 +334,7 @@ async function handleApi(req, res, url, pathname, config, service, sseClients) {
   if (cancelMatch && req.method === 'POST') {
     const body = await readJsonBody(req);
     const taskId = decodeURIComponent(cancelMatch[1]);
-    const result = service.cancelTask(taskId, body.reason, body.from || 'commander', body.source || 'ui');
+    const result = service.cancelTask(taskId, body.reason, body.from || 'commander', body.source || 'ui',body.revision);
     return sendJson(res, 200, result);
   }
 
@@ -426,7 +484,7 @@ function buildMcpSnippet(config) {
   return {
     mcpServers: {
       codot: {
-        command: 'node',
+        command: process.env.CODOT_NODE_BIN || process.execPath,
         args: [cliPath, 'mcp'],
         env: {
           CODOT_DATA_DIR: config.dataDir,

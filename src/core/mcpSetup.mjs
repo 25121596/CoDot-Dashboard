@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { APP_ROOT } from './charter.mjs';
@@ -21,18 +22,20 @@ export function getCodexMcpStatus(config, configPath = defaultCodexConfigPath())
       managed_block: false,
     };
   }
-  const text = fs.readFileSync(configPath, 'utf8');
+  let text;
+  try{ text=fs.readFileSync(configPath,'utf8'); }
+  catch{return {config_path:configPath,exists:true,configured:false,managed_block:false,unreadable:true}}
   const hasManaged = text.includes(BLOCK_START) && text.includes(BLOCK_END);
-  const hasSection = /^\s*\[mcp_servers\.codot\]\s*$/m.test(text);
+  const hasSection = /^\s*\[mcp_servers\.codot\]\s*(?:#.*)?$/m.test(text);
   return {
     config_path: configPath,
     exists: true,
-    configured: hasManaged || hasSection,
+    configured: hasSection,
     managed_block: hasManaged,
   };
 }
 
-export function installCodexMcp(config, { configPath = defaultCodexConfigPath(), appRoot = APP_ROOT, overwriteExisting = false, nodeCommand = process.env.CODOT_NODE_BIN || 'node' } = {}) {
+export function installCodexMcp(config, { configPath = defaultCodexConfigPath(), appRoot = APP_ROOT, overwriteExisting = false, nodeCommand = process.env.CODOT_NODE_BIN || process.execPath } = {}) {
   const resolved = path.resolve(configPath);
   const escToml = (v) => String(v).replace(/\\/g, '/').replace(/"/g, '\\"');
   const cliPath = escToml(path.join(appRoot, 'src', 'cli.mjs'));
@@ -41,8 +44,11 @@ export function installCodexMcp(config, { configPath = defaultCodexConfigPath(),
 
   const existing = fs.existsSync(resolved) ? fs.readFileSync(resolved, 'utf8') : '';
   const hasManaged = existing.includes(BLOCK_START) && existing.includes(BLOCK_END);
-  const hasManualSection = !hasManaged && /^\s*\[mcp_servers\.codot\]\s*$/m.test(existing);
+  const hasManualSection = !hasManaged && /^\s*\[mcp_servers\.codot\]\s*(?:#.*)?$/m.test(existing);
 
+  if(existing.includes(BLOCK_START)!==existing.includes(BLOCK_END)||
+      (hasManaged&&existing.indexOf(BLOCK_END)<existing.indexOf(BLOCK_START)))
+    throw Error('CoDot 配置标记不完整。原文件已保留，请检查 '+resolved);
   if (hasManualSection && !overwriteExisting) {
     return {
       updated: false,
@@ -76,14 +82,24 @@ export function installCodexMcp(config, { configPath = defaultCodexConfigPath(),
         fs.copyFileSync(resolved, bakPath);
       }
     }
-    const sep = existing && !existing.endsWith('\n\n')
-      ? (existing.endsWith('\n') ? '\n' : '\n\n')
+    const base = hasManualSection && overwriteExisting
+      ? existing.replace(/^[ \t]*\[mcp_servers\.codot(?:\.env)?\][ \t]*(?:#.*)?\r?\n?[\s\S]*?(?=^[ \t]*\[|(?![\s\S]))/gm,'')
+      : existing;
+    const sep = base && !base.endsWith('\n\n')
+      ? (base.endsWith('\n') ? '\n' : '\n\n')
       : '';
-    next = `${existing}${sep}${block}\n`;
+    next = `${base}${sep}${block}\n`;
   }
 
   ensureDir(path.dirname(resolved));
-  fs.writeFileSync(resolved, next, 'utf8');
+  const tmp=resolved+'.codot-'+crypto.randomUUID()+'.tmp';
+  try {
+    fs.writeFileSync(tmp,next,{encoding:'utf8',mode:0o600,flag:'wx'});
+    fs.renameSync(tmp,resolved);
+  } catch(err){
+    if(err.code!=='EEXIST')fs.rmSync(tmp,{force:true});
+    throw err;
+  }
 
   return {
     updated: true,

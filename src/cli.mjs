@@ -46,6 +46,10 @@ async function main() {
       return startServer({ openBrowser: false });
     case 'mcp':
       return runMcpStdio(config);
+    case 'brief':
+    case 'resume':
+      return console.log(JSON.stringify(await apiCall('POST','/api/brief',{project_id:flags.project,
+        resume:command==='resume',after_seq:flags.after===undefined?undefined:Number(flags.after)}),null,2));
     case 'standby':
       return standby(flags.agent,flags.after);
     case 'pool':
@@ -310,7 +314,10 @@ async function cliReport() {
 async function cliReview() {
   const res = await apiCall('POST', `/api/tasks/${encodeURIComponent(flags.task)}/review`, {
     from: flags.from || 'commander',
-    verdict: String(flags.verdict || 'PASS').toUpperCase(),
+    verdict: String(flags.verdict || '').toUpperCase(),
+    revision: flags.revision?Number(flags.revision):undefined,
+    request_seq: flags['request-seq']?Number(flags['request-seq']):undefined,
+    review_seq: flags['review-seq']?Number(flags['review-seq']):undefined,
     evidence: flags.evidence || '',
     notes: flags.notes || '',
     source: 'cli',
@@ -480,6 +487,8 @@ Usage:
   codot tray [--no-open]     Launch system tray app (Linux/Windows) & manage daemon
   codot serve                Start headless relay daemon (127.0.0.1:${config.port})
   codot mcp                  Run stdio MCP server (connects to local daemon)
+  codot brief [--project ID] [--after SEQ]  Decision queue or changes
+  codot resume [--project ID]  Load checkpoint and current work
   codot standby --agent ID   Stream actionable NDJSON continuously; --after SEQ resumes
   codot pool                 Show six seats, scheduled work and queue
   codot profile --agent ID --tags tag1,tag2 --max 5

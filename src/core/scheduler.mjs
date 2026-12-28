@@ -1,3 +1,4 @@
+import { estimate,plan,sampleKey } from './flow.mjs';
 import crypto from 'node:crypto';
 import path from 'node:path';
 import { normalizeScopePath, pathsOverlap } from './store.mjs';
@@ -76,7 +77,9 @@ export class Pool {
     this.db = store.db;
     this.db.exec(`CREATE TABLE IF NOT EXISTS pool_jobs (
       task_id TEXT PRIMARY KEY, revision INTEGER, request TEXT, queued_at INTEGER, reason TEXT
-    )`);
+    );
+    CREATE INDEX IF NOT EXISTS idx_pool_groups ON pool_jobs(task_id)
+      WHERE json_type(request,'$.payload.integrates')='array';`);
   }
 
   atomic(fn) {
@@ -138,6 +141,14 @@ export class Pool {
     const original = row ? JSON.parse(row.request) :
       this.store.listMessages({ taskId: task.task_id, type: 'ASSIGN', limit: 1 })[0];
     if (!original || original.revision !== task.revision) throw new Error('Missing original assignment');
+    // Only an explicit rebuild can bind newer input revisions. Keep the
+    // previous ASSIGN unchanged and collect fresh shared evidence on dispatch.
+    if(original.payload.integrates?.length){
+      original.payload.integrates=original.payload.integrates.map(({task_id})=>({
+        task_id,revision:this.store.getTask(task_id)?.revision,
+      }));
+      delete original.payload.shared_inputs;
+    }
     const notes = [review.notes || review.evidence, ...list(review.issues)].filter(Boolean).join('\n');
     this.queue({
       ...original, message_id: 'rework-' + crypto.randomUUID(), revision: task.revision + 1,
@@ -152,6 +163,14 @@ export class Pool {
     const p = m.payload;
     const id = m.task_id;
     const old = this.store.getTask(id);
+    this.ledger?.validate(p);
+    if(p.model!=null && (typeof p.model!=='string'||!p.model.trim()||p.model.length>100 || (p.model!=='native'&&m.to.length>1)))
+      throw Error('Choose one explicit model per seat');
+    if(p.estimate_min!=null && (!Number.isFinite(p.estimate_min)||p.estimate_min<=0||p.estimate_min>10080)) throw Error('Invalid estimate');
+    if(p.precheck_of){
+      const input=this.store.getTask(p.precheck_of);
+      if (!input || p.precheck_of===id || input.project_id!==m.project_id)throw Error('Unknown precheck input');
+    }
     if (old) {
       const group=this.store.reviewGroups().get(id);
       if (group && group.build.task_id!==id && ['ASSIGNED','RUNNING'].includes(group.build.status))
@@ -213,19 +232,22 @@ export class Pool {
       ? Number(p.pin_timeout_min)
       : 0;
 
-    const seen = new Set();
-    const visit = (dep) => {
-      if (dep === id) throw new Error('Cyclic dependency');
-      if (seen.has(dep)) return;
+    const seen=new Set();
+    const stack=[...p.depends_on,...(p.integrates||[]).map(i=>i.task_id)];
+    if(p.precheck_of)stack.push(p.precheck_of);
+    const lookup=this.db.prepare('SELECT request FROM pool_jobs WHERE task_id=?');
+    while(stack.length){
+      const dep=stack.pop();
+      if(dep===id)throw new Error('Cyclic dependency');
+      if(seen.has(dep))continue;
       seen.add(dep);
-      const job = this.db.prepare('SELECT request FROM pool_jobs WHERE task_id=?').get(dep);
-      if (job) {
-        const deps = JSON.parse(job.request).payload?.depends_on;
-        if (Array.isArray(deps)) deps.forEach(visit);
-      }
-    };
-    p.depends_on.forEach(visit);
-    for (const input of p.integrates||[]) visit(input.task_id);
+      const job=lookup.get(dep);
+      if(!job)continue;
+      const extra=JSON.parse(job.request).payload;
+      for(const x of extra.depends_on||[])stack.push(x);
+      for(const i of extra.integrates||[])stack.push(i.task_id);
+      if(extra.precheck_of)stack.push(extra.precheck_of);
+    }
     if (old) {
       this.db.prepare("UPDATE agents SET status='IDLE',activity_scope='IDLE',current_task_id=NULL,activity_label='',activity_project=NULL WHERE current_task_id=? AND activity_scope!='OTHER'").run(id);
     }
@@ -246,8 +268,7 @@ export class Pool {
       .run(id, m.revision, JSON.stringify(m), Date.now(), '等待调度');
   }
 
-  snapshot() {
-    const tasks = this.store.listTasks();
+  snapshot(tasks=this.store.listOpenTasks()) {
     const jobs = this.db.prepare(`SELECT p.task_id,p.reason,p.queued_at,t.status,p.request FROM pool_jobs p
       JOIN tasks t ON p.task_id=t.task_id AND p.revision=t.revision WHERE t.status NOT IN ('DONE','CANCELLED')`).all()
       .map(({ request, ...j }) => {
@@ -282,10 +303,15 @@ export class Pool {
       WHERE t.status='QUEUED' AND p.revision=t.revision ORDER BY p.queued_at,p.rowid`).all();
     if (!rows.length) return [];
 
-    const tasks = this.store.listTasks();
+    const tasks = this.store.listOpenTasks();
     const seats = this.seats(tasks);
     const now = Date.now();
     const byId = new Map(tasks.map((t) => [t.task_id, t]));
+    // Only fetch completed parents actually referenced by queued work.
+    const dependency=id=>{
+      if(!byId.has(id))byId.set(id,this.store.getTask(id));
+      return byId.get(id);
+    };
     const activeLocks = tasks.filter((t) => active.has(t.status) || ['PENDING_REVIEW', 'PENDING_FINAL'].includes(t.status));
 
     // Preload resource locks from active pool_jobs so build/capture mutual exclusion stays decoupled from allowed_paths.
@@ -313,6 +339,8 @@ export class Pool {
 
     const policy = this.store.speed();
     const primary = this.store.getWorkspace().project_id;
+    const links=this.store.links?.()||new Map();
+    const graph=plan(this.store,tasks);
     const limits = id => Object.hasOwn(policy.projects,id) ? policy.projects[id] : {min:0,max:6,priority:0};
     const used = new Map();
     let count = new Set(tasks.filter(t=>t.status==='PENDING_REVIEW' && t.reviewer_id!=='waiting').map(t=>t.reviewer_id)).size;
@@ -320,9 +348,16 @@ export class Pool {
       count += t.assignees.length;
       used.set(t.project_id,(used.get(t.project_id)||0)+t.assignees.length);
     }
+    const learning=new Map();
+    const writeReason=this.db.prepare('UPDATE pool_jobs SET reason=? WHERE task_id=? AND reason<>?');
+    const precheckPins=new Map();
     const ready = rows.map((row) => {
       const m = JSON.parse(row.request);
       const p = m.payload;
+      if(p.precheck_of && m.to.length===1 && !p.pin_timeout_min){
+        if(!precheckPins.has(p.precheck_of))precheckPins.set(p.precheck_of,new Set());
+        precheckPins.get(p.precheck_of).add(m.to[0]);
+      }
       const supports = list(p.supports);
       const blockedSupportedCount = supports.filter((sid) => {
         const st = byId.get(sid);
@@ -342,18 +377,26 @@ export class Pool {
         score: (p.priority || 0) + limits(m.project_id).priority +
           (policy.mode==='balanced' && m.project_id===primary ? 100 : 0) + supportBoost + evidenceBoost + waitMin,
       };
-    }).sort((a, b) => b.score - a.score);
+    }).sort((a,b)=>b.score-a.score || graph.get(b.m.task_id).cost-graph.get(a.m.task_id).cost);
 
     // Keep every feasible seat mask for the admitted priority prefix. A later
     // specialist can move an earlier flexible job without displacing it.
     const bit = a => 1 << seats.indexOf(a);
     let plans = new Map([[0, { cost: 0, jobs: [] }]]);
-    // Soft reservations apply only while a project has runnable work.
-    while (ready.length) {
-      const index = ready.findIndex(({m})=>(used.get(m.project_id)||0)<limits(m.project_id).min);
-      const {m,p,resLocks,row,score} = ready.splice(Math.max(0,index),1)[0];
+    // Occupancy only increases. Scan for reserved work once, deferring
+    // surplus jobs in priority order instead of rescanning the entire queue.
+    function* reservedFirst(){
+      const rest=[];
+      for(const job of ready){
+        const id=job.m.project_id;
+        if((used.get(id)||0)<limits(id).min)yield job;
+        else rest.push(job);
+      }
+      yield* rest;
+    }
+    for(const {m,p,resLocks,row,score} of reservedFirst()){
       const task = byId.get(m.task_id);
-      const setReason = (text) => this.db.prepare('UPDATE pool_jobs SET reason=? WHERE task_id=? AND reason<>?').run(text, m.task_id, text);
+      const setReason = text=>{if(row.reason!==text)writeReason.run(text,m.task_id,text)};
 
       const seatCount = m.to.length || 1;
       const occupied = used.get(m.project_id)||0;
@@ -361,16 +404,23 @@ export class Pool {
       if (count+seatCount>policy.parallel || occupied+seatCount>limits(m.project_id).max) {
         setReason('等待并发名额'); continue;
       }
+      const input=p.precheck_of && dependency(p.precheck_of);
+      if (p.precheck_of) {
+        if(!input || !['PENDING_REVIEW','PENDING_FINAL','DONE'].includes(input.status)){
+          setReason('等待预核输入 '+p.precheck_of);continue;
+        }
+        p.shared_inputs=[{task_id:input.task_id,revision:input.revision,artifacts:input.artifacts,evidence:input.evidence}];
+      }
       if (p.integrates?.length) {
-        const sources = p.integrates.map(i=>byId.get(i.task_id));
+        const sources = p.integrates.map(i=>dependency(i.task_id));
         if (sources.some((t,i)=>t?.revision!==p.integrates[i].revision || !['PENDING_REVIEW','PENDING_FINAL','DONE'].includes(t.status))) {
           setReason('等待联合集成输入或更新修订'); continue;
         }
         p.shared_inputs = sources.map(({task_id,revision,artifacts,evidence})=>({task_id,revision,artifacts,evidence}));
       }
-      const dep = (p.depends_on || []).find((id) => byId.get(id)?.status !== 'DONE');
+      const dep = (p.depends_on || []).find((id) => dependency(id)?.status !== 'DONE');
       if (dep) {
-        setReason(byId.has(dep) ? '等待依赖 ' + dep : '依赖任务不存在 ' + dep);
+        setReason(byId.get(dep) ? '等待依赖 ' + dep : '依赖任务不存在 ' + dep);
         continue;
       }
 
@@ -386,11 +436,27 @@ export class Pool {
         continue;
       }
 
+      const excluded=input?this.store.participants(input):[];
+      const compatible = a=>{
+        const l=links.get(a.id);
+        if(precheckPins.get(m.task_id)?.has(a.id)||excluded.includes(a.id) || ['SLEEPING','LOST'].includes(l?.state))return false;
+        if((p.model||'native')!==(l?.model||'native'))return false;
+        if(p.require_online||p.effort||p.model && p.model!=='native'){
+          if(!l?.connected||l.remote&&p.allow_remote!==true || (p.effort && p.effort!==l.effort))return false;
+        }
+        return true;
+      };
       const eligible = seats.filter((a) => a.max_difficulty >= p.difficulty && (p.required_tags || []).every((tag) => a.tags.includes(tag)));
       const text = `${p.title || ''} ${p.objective || ''}`;
       const match = (a) => matchTagsScore(a.tags, text);
-      const free = eligible.filter((a) => a.free).sort((a, b) => (
-        match(b) - match(a)
+      const key=sampleKey(p);
+      if(!learning.has(key))learning.set(key,estimate(this.store,p));
+      const learned=learning.get(key);
+      const scoreOf=a=>learned.scores.get(a.id)?.score||0;
+      const free = eligible.filter(a=>a.free&&compatible(a)).sort((a,b)=>(
+        Number(links.get(b.id)?.connected||false)-Number(links.get(a.id)?.connected||false)
+        || match(b) - match(a)
+        || scoreOf(b)-scoreOf(a)
         || a.recent_assignments - b.recent_assignments
         || a.assignments - b.assignments
         || a.last - b.last
@@ -434,11 +500,17 @@ export class Pool {
         }
       }
       if (!next.size) {
+        if(precheckPins.get(m.task_id)&&eligible.length&&eligible.every(a=>precheckPins.get(m.task_id).has(a.id))){
+          setReason('预核席与可用作者冲突，请调整预核席位');continue;
+        }
+        if (eligible.length && !eligible.some(compatible)) {setReason('等待在线且匹配的席位 · '+(p.model||'native'));continue;}
         setReason(pins.length && !expired ? '等待指定席位 ' + m.to.join(', ')
           : pref && timeout && !expired ? '等待偏好席位 ' + pref.id
           : eligible.length < required ? '技能或难度不匹配' : '等待空闲席位 ' + required);
         continue;
       }
+      try { this.ledger?.begin(m); }
+      catch(e) { setReason('依赖或证据待核实 · '+e.message);continue; }
       plans = next;
       count+=seatCount;
       used.set(m.project_id,occupied+seatCount);
@@ -448,10 +520,13 @@ export class Pool {
     const out = [];
     const best = [...plans.values()].sort((a,b) => a.cost - b.cost)[0];
     for (const { m,p,resLocks,score,match,setReason,chosen,modeLabel } of best.jobs) {
+      const learned=learning.get(sampleKey(p)).scores.get(chosen[0].id);
       const bestMatch = chosen.length === 1 ? match(chosen[0]) : 0;
       m.to = chosen.map((a) => a.id);
       m.timestamp = new Date().toISOString();
       const detail = `${modeLabel} · ${m.to.join(', ')} · 优先分 ${score} · 难度 ${p.difficulty}`
+        + (learned ? ' · 同类 '+learned.n+' 单，评分 '+learned.score : '')
+        + (p.model ? ' · '+p.model : '')
         + (bestMatch > 0 ? ` · 匹配+${bestMatch}` : '')
         + (resLocks.length ? ` · 锁:${resLocks.join(',')}` : '')
         + ((p.required_tags || []).length ? ` · ${p.required_tags.join(', ')}` : '');

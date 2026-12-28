@@ -1,3 +1,4 @@
+import { setupFlow, createRefreshQueue } from './flow.js';
 const STATUS_LABELS = {
   QUEUED: '排队中', IDLE: '空闲',
   ASSIGNED: '待接收',
@@ -25,20 +26,53 @@ const LANES = [
 let token = bootstrapToken();
 let state = null;
 let projectFilter = sessionStorage.getItem('codot_project') || '';
-let requestId = 0;
+let loading = null;
+let reconnectTimer = 0;
+let reconnectDelay = 1000;
+const updates = createRefreshQueue(() => {
+  if (!document.hidden && token) refreshQuietly();
+});
 const projectQuery = () => projectFilter ? '?project_id=' + encodeURIComponent(projectFilter) : '';
 async function fetchDashboard() {
-  const id = ++requestId;
-  const next = await api('GET', '/api/state' + projectQuery());
-  if (id !== requestId) return false;
-  state = next;
-  return true;
+  // A user action can supersede a pending view immediately. SSE updates wait for
+  // the active request to finish and merge into one trailing snapshot.
+  loading?.abort();
+  const request = loading = new AbortController();
+  updates.begin();
+  try {
+    const query = new URLSearchParams(projectQuery());
+    const view = updateFlow.view();
+    if (view !== 'classic') query.set('view', view);
+    const signal = AbortSignal.any([request.signal, AbortSignal.timeout(15000)]);
+    const next = await api('GET', '/api/state' + (query.size ? '?' + query : ''), undefined, signal);
+    if (loading !== request) return false;
+    if (projectFilter && !next.projects.some(p => p.project_id === projectFilter)) {
+      projectFilter = '';
+      sessionStorage.removeItem('codot_project');
+      return fetchDashboard();
+    }
+    state = next;
+    updateFlow(next);
+    return true;
+  } catch (err) {
+    if (request.signal.aborted) return false;
+    throw err;
+  } finally {
+    if (loading === request) {
+      loading = null;
+      updates.finish();
+    }
+  }
 }
 async function selectProject(id) {
   projectFilter = id;
+  for (const control of ['project-stop','project-default','limits-open','btn-connect']) $(control).disabled = true;
+  $('flow-content').inert = true;
+  document.querySelector('.main-grid').inert = true;
   sessionStorage.setItem('codot_project', id);
   expandedDone = false;
   activeTaskId = null;
+  $('modal-task-detail').classList.add('hidden');
   await refreshQuietly();
 }
 
@@ -47,6 +81,7 @@ let activeTaskId = null;
 
 const $ = (id) => document.getElementById(id);
 
+const updateFlow=setupFlow({$,api,esc,labels:STATUS_LABELS,selectProject,refresh:refreshQuietly,toast});
 function bootstrapToken() {
   const hash = window.location.hash || '';
   const m = /(?:^#|&)token=([^&]+)/.exec(hash);
@@ -86,9 +121,9 @@ function toast(msg) {
   toast._t = setTimeout(() => el.classList.add('hidden'), 2600);
 }
 
-async function api(method, path, body) {
+async function api(method, path, body, signal) {
   const res = await fetch(path, {
-    method,
+    method, signal,
     headers: {
       Authorization: `Bearer ${token}`,
       ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}),
@@ -96,7 +131,10 @@ async function api(method, path, body) {
     ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
   });
   if (res.status === 401) {
-    showAuthGate('Token 无效或缺失，请重新输入。');
+    eventSource?.close();
+    clearTimeout(reconnectTimer);
+    $('sse-dot').classList.remove('live');
+    showAuthGate('连接凭据已失效。通过托盘或桌面快捷方式重新打开即可。');
     throw new Error('UNAUTHORIZED');
   }
   const data = await res.json().catch(() => ({}));
@@ -116,55 +154,84 @@ function showAuthGate(errText = '') {
   }
 }
 
-async function loadState() {
-  if (!await fetchDashboard()) return;
-  $('auth-gate').classList.add('hidden');
-  render();
+function showSyncWarning(message) {
+  $('sync-notice').hidden = !message;
+  $('sync-message').textContent = message || '';
+  $('sse-dot').title = message || '实时连接正常';
+}
+
+function retryConnection() {
+  if (reconnectTimer || !$('auth-gate').classList.contains('hidden')) return;
+  const delay = reconnectDelay;
+  reconnectDelay = Math.min(15000, delay * 2);
+  reconnectTimer = setTimeout(() => {
+    reconnectTimer = 0;
+    if (!document.hidden) refreshQuietly();
+  }, delay);
 }
 
 function connectSse() {
-  if (eventSource) {
-    eventSource.close();
-    eventSource = null;
-  }
-  eventSource = new EventSource(`/api/events?token=${encodeURIComponent(token)}`);
-  eventSource.addEventListener('ready', () => $('sse-dot').classList.add('live'));
-  eventSource.addEventListener('message', e => {
-    const m = JSON.parse(e.data).message;
-    if (m && (!projectFilter || m.project_id === projectFilter) && ['WAKE','ACK_TIMEOUT','REVIEW_REQUEST','REVIEW_RELEASE'].includes(m.type)) {
+  eventSource?.close();
+  const stream = eventSource = new EventSource(`/api/events?compact=1&token=${encodeURIComponent(token)}`);
+  let resuming = false;
+  stream.addEventListener('ready', ev => {
+    if (stream !== eventSource) return;
+    $('sse-dot').classList.add('live');
+    // Mode, project and heartbeat changes need not advance the message sequence.
+    if (resuming || JSON.parse(ev.data).latest_seq !== state?.latest_seq) updates.request();
+    else showSyncWarning('');
+    resuming = false;
+  });
+  stream.addEventListener('message', ev => {
+    const m = JSON.parse(ev.data).message;
+    if (m && !document.hidden && (!projectFilter || m.project_id === projectFilter) && ['WAKE','ACK_TIMEOUT','REVIEW_REQUEST','REVIEW_RELEASE'].includes(m.type)) {
       toast([m.task_id, m.payload.seat || m.to.join(', '), m.payload.summary].join(' · '));
     }
-    refreshQuietly();
+    updates.request();
   });
-  eventSource.addEventListener('agent', () => refreshQuietly());
-  eventSource.addEventListener('mode', () => refreshQuietly());
-  eventSource.addEventListener('reviewers', () => refreshQuietly());
-  eventSource.addEventListener('usage', (e) => {
-    try {
-      const evt = JSON.parse(e.data);
-      if (evt.codex_usage && state) {
-        state.codex_usage = evt.codex_usage;
-        renderCodexUsageBar();
-        if (!$('modal-usage').classList.contains('hidden')) renderUsageModal();
-      }
-    } catch {
-      refreshQuietly();
-    }
+  for (const name of ['agent','mode','reviewers','charter','workspace']) stream.addEventListener(name, updates.request);
+  stream.addEventListener('usage', ev => {
+    if (document.hidden || !state) return;
+    const usage = JSON.parse(ev.data).codex_usage;
+    if (!usage) return;
+    state.codex_usage = usage;
+    if (!state.flow) renderCodexUsageBar();
+    else updateFlow.usage(usage);
+    if (!$('modal-usage').classList.contains('hidden')) renderUsageModal();
   });
-  eventSource.addEventListener('charter', () => refreshQuietly());
-  eventSource.addEventListener('workspace', () => refreshQuietly());
-  eventSource.onerror = () => $('sse-dot').classList.remove('live');
+  stream.onerror = () => {
+    if (stream !== eventSource) return;
+    resuming = true;
+    $('sse-dot').classList.remove('live');
+    showSyncWarning('已断开实时连接。正在重新连接，当前显示上次同步的数据。');
+    if (stream.readyState === EventSource.CLOSED) retryConnection();
+  };
 }
 
 async function refreshQuietly() {
   try {
+    const last = state;
     if (!await fetchDashboard()) return;
+    $('auth-gate').classList.add('hidden');
     render();
-    if (activeTaskId) renderTaskDetail(activeTaskId);
-  } catch {
-    // auth gate already handles 401
+    if (activeTaskId && state.latest_seq !== last?.latest_seq) renderTaskDetail(activeTaskId);
+    if (!eventSource || eventSource.readyState === EventSource.CLOSED) connectSse();
+    else if (eventSource.readyState === EventSource.OPEN) showSyncWarning('');
+    clearTimeout(reconnectTimer);
+    reconnectTimer = 0;
+    reconnectDelay = 1000;
+  } catch (err) {
+    if (err.message === 'UNAUTHORIZED') return;
+    showSyncWarning('暂时无法同步看板。请检查 CoDot 托盘中的本机服务。');
+    if (!$('auth-gate').classList.contains('hidden')) showAuthGate('连接失败，请检查本机服务后重试。');
+    else retryConnection();
   }
 }
+
+$('sync-retry').onclick = () => {
+  if (eventSource?.readyState === EventSource.CONNECTING) eventSource.close();
+  refreshQuietly();
+};
 
 let expandedDone=false;
 const historyStorageKey='codot.hiddenDone.v1';
@@ -194,6 +261,9 @@ $('history-restore').onclick=()=>{state.tasks.forEach(t=>hiddenDone.delete(doneK
 function render() {
   if (!state) return;
 
+  for (const control of ['project-default','limits-open','btn-connect']) $(control).disabled = false;
+  $('flow-content').inert = false;
+  document.querySelector('.main-grid').inert = false;
   const enabled = Boolean(state.codot_enabled);
   const toggle = $('codot-toggle');
   toggle.classList.toggle('on', enabled);
@@ -205,9 +275,12 @@ function render() {
   const selected = projects.find(p => p.project_id === state.selected_project);
   const view = selected ? [selected] : projects;
   const sum = key => view.reduce((n,p) => n + p[key], 0);
-  $('project-select').replaceChildren(new Option('全部项目 · ' + projects.length,''),
-    ...projects.map(p => new Option(p.project_id + (p.project_id === state.project_id ? ' · 默认' : '') + '  (' + p.active + ')',p.project_id)));
-  $('project-select').value = state.selected_project || '';
+  const options=[['全部项目 · ' + projects.length,''],
+    ...projects.map(p=>[p.project_id+(p.project_id===state.project_id?' · 默认':'')+'  ('+p.active+')',p.project_id])];
+  const select=$('project-select');
+  if(select.options.length!==options.length || options.some(([label,id],i)=>select.options[i].textContent!==label || select.options[i].value!==id))
+    select.replaceChildren(...options.map(([label,id])=>new Option(label,id)));
+  if(select.value!==(state.selected_project||''))select.value=state.selected_project||'';
   $('project-progress').textContent = `进行中 ${sum('active')} · 排队 ${sum('queued')} · 阻塞 ${sum('blocked')} · 完成 ${sum('done')}`;
   $('project-path').textContent = selected?.workspace_root || '全部项目共享六席';
   $('project-path').title = $('project-path').textContent;
@@ -217,6 +290,11 @@ function render() {
   $('project-stop').hidden = !selected;
   $('project-stop').disabled = !selected?.active;
   $('workspace-pill').textContent = `默认 · ${state.project_id} · ${state.workspace_root}`;
+  renderSettings();
+  if(state.flow){
+    $('conflict-banner').classList.add('hidden');
+    return;
+  }
   const rp = state.reviewer_pool || { max_reviewers: 3, queued_reviews: 0 };
   $('metrics-summary').textContent = `待审 ${rp.queued_reviews} · 活跃审核席 ${(rp.active_reviewers || []).length}/${rp.max_reviewers} · ${state.tasks.length} 任务 · Seq ${state.latest_seq}`;
   document.querySelectorAll('#reviewer-seg .seg-btn').forEach((btn) => {
@@ -430,6 +508,9 @@ function render() {
         })
         .join('');
 
+}
+
+function renderSettings(){
   $('mcp-snippet').textContent = JSON.stringify(state.mcp_config || {}, null, 2);
   $('spool-dir-text').textContent = state.spool_dir || '';
 
@@ -645,16 +726,34 @@ $('btn-refresh-usage-modal').onclick = () => refreshCodexUsage();
 
 function openTaskDetail(taskId) {
   activeTaskId = taskId;
+  $('detail-title').textContent = taskId;
+  $('detail-body').textContent = '正在加载…';
+  $('detail-actions').replaceChildren();
   renderTaskDetail(taskId);
   $('modal-task-detail').classList.remove('hidden');
 }
 
-function renderTaskDetail(taskId) {
-  const t = state?.tasks.find((x) => x.task_id === taskId);
+async function renderTaskDetail(taskId) {
+  const project=state?.selected_project;
+  const seq=state?.latest_seq;
+  let detail;
+  if(state?.flow){
+    try{detail=await api('POST','/api/detail',{task_id:taskId})}
+    catch(err){
+      if(activeTaskId===taskId&&seq===state?.latest_seq){
+        $('detail-body').textContent='暂时无法读取任务详情 · '+err.message;
+        $('detail-actions').innerHTML='<button id="detail-retry" class="btn">重新加载</button>';
+        $('detail-retry').onclick=()=>openTaskDetail(taskId);
+      }
+      return;
+    }
+    if(activeTaskId!==taskId||state?.selected_project!==project||seq!==state?.latest_seq)return;
+  }
+  const t = detail?.task||state?.tasks?.find((x) => x.task_id === taskId);
   if (!t) return;
   $('detail-title').textContent = `${t.task_id} · r${t.revision} — ${t.title}`;
 
-  const taskMsgs = (state?.messages || []).filter((m) => m.task_id === taskId);
+  const taskMsgs = (detail?.recent||state?.messages || []).filter((m) => m.task_id === taskId);
   $('detail-body').innerHTML = `
     <div class="task-tags">
       <span class="badge badge-${esc(t.status)}">${esc(STATUS_LABELS[t.status] || t.status)}</span>
@@ -693,12 +792,13 @@ function renderTaskDetail(taskId) {
     btn.onclick = async () => {
       try {
         await api('POST', `/api/tasks/${encodeURIComponent(t.task_id)}/cancel`, {
-          reason: 'Terminated from CoDot Dashboard.',
+          revision: t.revision, reason: 'Terminated from CoDot Dashboard.',
         });
         toast(`已终止任务：${t.task_id}`);
         await refreshQuietly();
       } catch (err) {
         toast(`终止失败：${err.message}`);
+        await refreshQuietly();
       }
     };
   });
@@ -708,12 +808,7 @@ function renderTaskDetail(taskId) {
 $('auth-submit-btn').onclick = async () => {
   token = $('auth-token-input').value.trim();
   sessionStorage.setItem('codot_token', token);
-  try {
-    await loadState();
-    connectSse();
-  } catch {
-    // error shown in auth gate
-  }
+  await refreshQuietly();
 };
 
 $('codot-toggle').onclick = async () => {
@@ -883,6 +978,7 @@ $('btn-stop-all').onclick = async () => {
 $('btn-export').onclick = async () => {
   try {
     const res = await fetch('/api/export' + projectQuery(), { headers: { Authorization: `Bearer ${token}` } });
+    if (!res.ok) throw Error('HTTP '+res.status);
     const blob = await res.blob();
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
@@ -970,20 +1066,15 @@ document.addEventListener('click', (e) => {
   }
 });
 
-// Periodically refresh relative heartbeat timestamps
-setInterval(() => {
-  if (state) render();
-}, 15000);
+// The service emits presence transitions, including heartbeat expiry.
+document.addEventListener('visibilitychange',()=>{
+  if(!document.hidden&&token&&$('auth-gate').classList.contains('hidden'))refreshQuietly();
+});
 
 (async function boot() {
   if (!token) {
     showAuthGate('');
     return;
   }
-  try {
-    await loadState();
-    connectSse();
-  } catch {
-    // auth gate already shown
-  }
+  await refreshQuietly();
 })();

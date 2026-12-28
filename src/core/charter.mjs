@@ -227,7 +227,7 @@ export function injectAgentsMdPointer(config, { targetPath = defaultCodexAgentsP
     '## CoDot Managed Charter',
     '',
     `When CoDot mode is ON, follow the managed charter at \`${paths.managedPath}\` (version \`v${status.charter_version}\`, sha256 \`${status.sha256_short}\`).`,
-    'Use `codot_status` / `codot_get_charter` and `codot_wait_event` over MCP instead of email. Report non-CoDot sub-agent work via `codot_report_activity`.',
+    'Use `codot_brief` / `codot_get_charter` and `codot_wait_event` over MCP. Reserve `codot_status` for full diagnostics. Report non-CoDot sub-agent work via `codot_report_activity`.',
     MARKER_END,
   ].join('\n');
 

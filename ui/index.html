@@ -6,12 +6,13 @@
   <title>CoDot Dashboard</title>
   <link rel="icon" type="image/png" href="/assets/icon.png" />
   <link rel="stylesheet" href="/styles.css" />
+  <link rel="stylesheet" href="/flow.css" />
 </head>
 <body>
   <div id="auth-gate" class="auth-gate hidden">
     <div class="auth-card">
       <h2>连接本地 CoDot Relay</h2>
-      <p class="muted">请从启动链接打开仪表盘，或粘贴本机 <code>auth.token</code> 内容。</p>
+      <p class="muted">双击桌面快捷方式，或从托盘菜单打开看板，即可自动连接。也可以粘贴本机 <code>auth.token</code> 的内容。</p>
       <input id="auth-token-input" type="password" placeholder="粘贴 Bearer Token" />
       <button id="auth-submit-btn" class="btn btn-primary">连接</button>
       <p id="auth-error" class="error-text hidden"></p>
@@ -40,6 +41,7 @@
       <div class="actions-group">
         <button id="btn-update" class="btn version-pill" title="查看宪章注入状态与检查软件更新">v0.1.0 · 宪章</button>
         <button id="btn-selftest" class="btn" title="运行本地回环自检（不调用真实模型）">回环自检</button>
+        <button id="btn-start" class="btn">快速开始</button>
         <button id="btn-connect" class="btn">接入配置</button>
         <button id="btn-export" class="btn">导出日志</button>
         <button id="btn-stop-all" class="btn btn-danger">全局停工</button>
@@ -69,12 +71,17 @@
         <div><button type="button" class="btn" id="limits-close">取消</button> <button class="btn btn-primary">保存</button></div>
       </form>
     </dialog>
+    <div id="sync-notice" class="banner banner-warn" role="status" hidden>
+      <span id="sync-message"></span> <button type="button" id="sync-retry" class="btn btn-sm">立即重试</button>
+    </div>
     <div id="paused-banner"   class="banner banner-warn hidden">
       CoDot 模式当前已关闭（<strong>OFF</strong>）：已暂停新任务派工，仅保留状态监测与 <code>CANCEL</code> 终止信号。
     </div>
 
     <div id="conflict-banner" class="banner banner-danger hidden"></div>
 
+    <nav id="flow-nav" aria-label="协作视图"></nav>
+    <div id="flow-content"></div>
     <section class="summary-section">
       <div id="summary-strip" class="summary-strip"></div>
       <div id="codex-usage-bar" class="usage-bar"></div>

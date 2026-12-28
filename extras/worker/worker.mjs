@@ -1,0 +1,125 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import {createHash} from 'node:crypto';
+import {setTimeout as delay} from 'node:timers/promises';
+
+// No tool execution. A remote model receives only the objective.
+export function readProfile(file) {
+  const p=JSON.parse(fs.readFileSync(file,'utf8'));
+  const url=new URL(p.endpoint);
+  const remote=!['127.0.0.1','[::1]'].includes(url.hostname);
+  if(url.username||url.password||url.search||url.hash||!['http:','https:'].includes(url.protocol)
+    || (remote&&(p.allow_remote!==true || url.protocol!=='https:')))throw Error('Use loopback or explicitly enabled HTTPS');
+  if(!['ollama','chat'].includes(p.protocol)||!p.model||p.model==='native'||
+    !Number.isSafeInteger(p.max_tokens)||p.max_tokens<1||p.max_tokens>16384)
+    throw Error('Specify protocol, exact model and max_tokens (1–16384)');
+  if(p.api_key_env && !process.env[p.api_key_env])throw Error('Missing model credential environment variable');
+  if(p.effort && p.protocol!=='chat')throw Error('Explicit effort requires chat protocol');
+  for(const rate of [p.input_usd_per_million,p.output_usd_per_million])
+    if(rate!=null&&(!Number.isFinite(rate)||rate<0))throw Error('Invalid token price');
+  if(p.images_by_task&&!p.image_root)throw Error('Missing local image directory');
+  if(p.image_root){
+    if(remote||!path.isAbsolute(p.image_root)||!fs.statSync(p.image_root).isDirectory())
+      throw Error('Image directory requires an absolute folder and a local endpoint');
+    p.image_root=fs.realpathSync(p.image_root);
+  }
+  return {...p,remote};
+}
+
+export async function generate(p,job,signal) {
+  if(p.remote && !job.allow_remote)throw Error('Remote processing was not authorized');
+  if(job.effort && job.effort!==p.effort)throw Error('Incompatible reasoning setting');
+  const headers={'Content-Type':'application/json'};
+  if(p.api_key_env)headers.Authorization='Bearer '+process.env[p.api_key_env];
+  const body={model:p.model,messages:[{role:'user',content:job.objective}],stream:false};
+  if(job.images?.length){
+    if(p.remote||!p.image_root)throw Error('Local images disabled');
+    const images=job.images.map(x=>{
+      const file=fs.realpathSync(path.resolve(job.workspace,x.name));
+      const rel=path.relative(p.image_root,file);
+      if(path.isAbsolute(rel)||rel==='..'||rel.startsWith('..'+path.sep)||fs.statSync(file).size>8*1024*1024)
+        throw Error('Image outside approved folder or larger than 8 MiB');
+      const data=fs.readFileSync(file);
+      if(createHash('sha256').update(data).digest('hex')!==x.hash)throw Error('Image changed');
+      const prefix=data.subarray(0,8).toString('hex');
+      const mime=prefix==='89504e470d0a1a0a'?'image/png':prefix.startsWith('ffd8ff')?'image/jpeg':null;
+      if(!mime)throw Error('Expected PNG or JPEG');
+      return {mime,value:data.toString('base64')};
+    });
+    if(p.protocol==='ollama')body.messages[0].images=images.map(x=>x.value);
+    else body.messages[0].content=[{type:'text',text:job.objective},...images.map(x=>({
+      type:'image_url',image_url:{url:'data:'+x.mime+';base64,'+x.value}
+    }))];
+  }
+  if(p.protocol==='ollama')body.options={num_predict:p.max_tokens};
+  else { body.max_tokens=p.max_tokens; if(p.effort)body.reasoning_effort=p.effort; }
+  const res=await fetch(p.endpoint,{method:'POST',redirect:'error',headers,body:JSON.stringify(body),signal});
+  if(!res.ok)throw Error('Model HTTP '+res.status);
+  const r=await res.json();
+  if(r.model && r.model!==p.model)throw Error('Unexpected response model');
+  const text=p.protocol==='ollama'?r.message?.content:r.choices?.[0]?.message?.content;
+  if(typeof text!=='string'||!text.trim()||Buffer.byteLength(text)>96000)throw Error('Invalid or oversized model output');
+  if(r.done_reason==='length'||r.choices?.[0]?.finish_reason==='length')throw Error('Generation reached token limit');
+  const input=r.usage?.prompt_tokens??r.prompt_eval_count??0,output=r.usage?.completion_tokens??r.eval_count??0;
+  const cost=(input*(p.input_usd_per_million||0)+output*(p.output_usd_per_million||0))/1e6;
+  return {evidence:text,model:p.model,model_usage:{total_tokens:r.usage?.total_tokens??input+output,cost_usd:cost}};
+}
+
+export async function runWorker(api,flags) {
+  const p=readProfile(flags.profile);
+  const seat=flags.agent;
+  if(!seat)throw Error('Specify --agent SEAT');
+  let session,backoff=1000;
+  const pulse=async(sleep=false)=>{
+    const reply=await api('POST','/api/pulse',{seat,session,model:p.model,effort:p.effort,remote:p.remote,sleep});
+    session=reply.session;
+    return reply;
+  };
+  try {
+    for(;;){
+      let r;
+      try{r=await pulse();backoff=1000}
+      catch(err){
+        if(!err.cause||flags.once)throw err;
+        await delay(backoff);backoff=Math.min(15000,2*backoff);continue;
+      }
+      const j=r.job;
+      if(!r.enabled||!j||j.status!=='ASSIGNED'){
+        if(flags.once)return;
+        await delay(2500);continue;
+      }
+      const report=(type,payload)=>api('POST','/api/messages',{task_id:j.id,revision:j.revision,type,
+        from:seat,to:['commander'],payload,source:'runner'});
+      const ack=await report('ACK',{model:p.model});
+      if(ack.duplicate||ack.task?.status!=='RUNNING')continue;
+      const controller=new AbortController();
+      let updating;
+      const check=()=>updating??=pulse().then(a=>{
+        if(!a.enabled||a.job?.id!==j.id||a.job?.revision!==j.revision||a.job.status!=='RUNNING')controller.abort();
+      }).catch(()=>controller.abort()).finally(()=>{updating=null});
+      const timer=setInterval(check,5000);
+      try {
+        const requested=Object.hasOwn(p.images_by_task||{},j.id)?p.images_by_task[j.id]:null;
+        if(requested){
+          if(p.remote||!Array.isArray(requested)||!requested.length||requested.length>4)
+            throw Error('Expected one to four local images');
+          const detail=await api('POST','/api/detail',{task_id:j.id});
+          if(detail.task.revision!==j.revision)throw Error('Revision changed');
+          j.workspace=detail.task.workspace_root;
+          j.images=requested.map(name=>{
+            const x=detail.inputs?.find(x=>x.name===name);
+            if(!x)throw Error('Only tracked inputs are allowed');
+            return x;
+          });
+        }
+        const payload=await generate(p,j,AbortSignal.any([controller.signal,AbortSignal.timeout(300000)]));
+        await check();
+        if(!controller.signal.aborted)await report('RESULT',payload);
+      } catch(err) {
+        await check();
+        if(!controller.signal.aborted)await report('BLOCKED',{risks:String(err.message).slice(0,200),block_kind:'ERROR'});
+      } finally {clearInterval(timer)}
+      if(flags.once)return;
+    }
+  } finally {if(session)await pulse(true).catch(()=>{});}
+}

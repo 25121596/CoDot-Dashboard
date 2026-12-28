@@ -51,7 +51,7 @@ try {
 }
 
 # 2. Build clean universal zip payload
-foreach ($item in @('src','ui','desktop','codex-plugin','scripts','docs','tests','CHARTER.md','README.md','LICENSE','package.json','.gitignore')) {
+foreach ($item in @('src','ui','desktop','codex-plugin','scripts','docs','tests','CHARTER.md','README.md','LICENSE','package.json','.gitignore','.gitattributes')) {
   $srcPath = Join-Path $repoRoot $item
   if (Test-Path $srcPath) { Copy-Item -Recurse -Force $srcPath $stage }
 }
@@ -78,9 +78,9 @@ $patchedInstaller = [regex]::Replace($rawInstaller, $pattern, "private const str
 Set-Content -Path $installerSrcTemp -Value $patchedInstaller -Encoding UTF8
 
 if (Test-Path $iconPath) {
-  & $csc.FullName /nologo /codepage:65001 /target:winexe /optimize+ "/win32icon:$iconPath" "/out:$installerExe" "/resource:$zip,codot-payload.zip" /r:System.dll /r:System.Windows.Forms.dll /r:System.IO.Compression.dll /r:System.IO.Compression.FileSystem.dll /r:Microsoft.CSharp.dll $installerSrcTemp
+  & $csc.FullName /nologo /codepage:65001 /target:winexe /optimize+ "/win32icon:$iconPath" "/out:$installerExe" "/resource:$zip,codot-payload.zip" /r:System.dll /r:System.Windows.Forms.dll /r:System.Drawing.dll /r:System.IO.Compression.dll /r:System.IO.Compression.FileSystem.dll /r:Microsoft.CSharp.dll $installerSrcTemp
 } else {
-  & $csc.FullName /nologo /codepage:65001 /target:winexe /optimize+ "/out:$installerExe" "/resource:$zip,codot-payload.zip" /r:System.dll /r:System.Windows.Forms.dll /r:System.IO.Compression.dll /r:System.IO.Compression.FileSystem.dll /r:Microsoft.CSharp.dll $installerSrcTemp
+  & $csc.FullName /nologo /codepage:65001 /target:winexe /optimize+ "/out:$installerExe" "/resource:$zip,codot-payload.zip" /r:System.dll /r:System.Windows.Forms.dll /r:System.Drawing.dll /r:System.IO.Compression.dll /r:System.IO.Compression.FileSystem.dll /r:Microsoft.CSharp.dll $installerSrcTemp
 }
 
 if ($LASTEXITCODE -ne 0) {

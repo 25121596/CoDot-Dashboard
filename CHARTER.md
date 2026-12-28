@@ -1,4 +1,4 @@
-# CoDot 多代理协作宪章（通用版 v0.2.5）
+# CoDot 多代理协作宪章（通用版 v0.3.0）
 
 > 适用范围：适用于 **Codex × Dots（纯传话）× 六名子代理** 通过 CoDot Dashboard 本地中转协作的项目（软件工程、科研实验、数据分析、技术写作、自动化测试等）。  
 > 版本号与软件 Release 同步递增；本文件不包含特定项目路径或个人账号信息。
@@ -146,6 +146,16 @@
 - **离线与阻塞**：若目标代理不可达、目录无权限或本地服务异常，必须记录 `BLOCKED` 与具体原因，不得虚报收信或完成。
 
 
-## 流水线协作（v0.2.5）
+## 流水线协作（v0.3.0）
 
 指挥端优先用 codot_create_batch 提前投递已授权的独立任务，极速模式每批最多 24 项。有共同构建证据的任务通过 integrates 合并构建。执行席提交 RESULT 后继续监听新任务与返工。首验席按最新 REVIEW_REQUEST 的序号通过 codot_review_claim 认领，10 分钟内续期或主动释放。联合验收共享证据，各项独立判定。codot_review_batch 按队列顺序提交并逐项核对结果。终审仍由指挥端作出。
+
+### 简报、恢复与证据
+
+优先用 codot_brief 查看 enabled、mode、待决事项和 next_seq。需要单项证据时用 codot_detail，需要完整诊断时再读 codot_status。指挥端等待时优先用 codot_standby，seat=commander，max_events=12，逐项处理 events 后用该页 next_seq 续读。派工、消息、单项审批和终止优先传 compact=true 获取精简回执。终止任务时传当前 revision。阶段交接用 codot_checkpoint 保存项目目标、决定、下一步和已处理消息游标。恢复时使用项目 ID 与 resume=true。检查点不能替代授权或唤醒已暂停的项目。
+
+验收不等整批。指挥端接班时先用 codot_review_inbox(seat="commander", project_id=当前项目) 取待终审项。收到 REVIEW 或 FINAL_REMINDER 就核验已就绪项，逐项检查本地成果、验收条件、风险和独立首验。摘要截断时查 codot_detail。用 codot_review_batch 分项带回 task_id、revision、review_seq、verdict 和核实证据，逐项读回执。有疑点的单项单独处理。不得因等待超时或收到提醒自动通过。
+
+首验席主动接审可用 codot_standby(claim_review=true)，拿到 claim 即已认领，无须重复调用。预阅 REVIEW_PREVIEW 仅限空闲时只读，正式工作优先，不能据此提交结论。收到 REVIEW_REQUEST 后必须核对当前修订和最终构建，提交时带原 request_seq。REVIEW_NUDGE 沿用原 request_seq，不能用提醒序号代替。遇到 RELEASE、取消、归属或修订改变时停止旧审阅。
+
+长轮询或心跳只表明席位连接。失联先检查当前修订和进度，指挥端确认旧执行者已停止才可用 codot_recover 改派。预核及缓存复用仍须独立首验和终审。输入或输出发生变化时先核对受影响任务，再决定是否返工。沿用用户指定模型和强度，未经明确授权不得切换模型或发送内容至外部服务。

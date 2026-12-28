@@ -5,10 +5,38 @@ using System.Drawing.Drawing2D;
 using System.IO;
 using System.Net;
 using System.Threading;
+using System.Text.RegularExpressions;
 using System.Windows.Forms;
 
 namespace CoDotDesktop
 {
+    // All three fields come from the authenticated health response. Older
+    // daemons omit them, so they continue to work without showing reminders.
+    internal sealed class ReviewReminder
+    {
+        private long _lastSeq;
+        private DateTime _nextAllowed;
+
+        private static long Number(string body, string key)
+        {
+            long value;
+            var match = Regex.Match(body, "\"" + key + @"""\s*:\s*([0-9]+)\s*[,}]");
+            return Int64.TryParse(match.Groups[1].Value, out value) ? value : 0;
+        }
+
+        internal long DueCount(string body, bool enabled, DateTime now)
+        {
+            if (!enabled || now < _nextAllowed || String.IsNullOrEmpty(body)) return 0;
+            long count = Number(body, "pending_final");
+            if (count == 0) return 0;
+            long seq = Number(body, "oldest_final_seq");
+            if (seq == 0 || seq == _lastSeq || Number(body, "oldest_final_age_ms") < 30000) return 0;
+            _lastSeq = seq;
+            _nextAllowed = now.AddMinutes(2);
+            return count;
+        }
+    }
+
     internal sealed class TrayApp : ApplicationContext
     {
         private readonly string _appRoot;
@@ -20,6 +48,9 @@ namespace CoDotDesktop
 
         private readonly NotifyIcon _trayIcon;
         private readonly ToolStripMenuItem _modeItem;
+        private readonly ToolStripMenuItem _reminderItem;
+        private readonly ReviewReminder _reminder = new ReviewReminder();
+        private bool _reviewBalloon;
         private readonly Icon _iconOn;
         private readonly Icon _iconOff;
         private readonly System.Windows.Forms.Timer _syncTimer;
@@ -27,6 +58,46 @@ namespace CoDotDesktop
         private Process _daemonProcess;
         private bool _codotEnabled = true;
         private bool _daemonOnline = false;
+
+        internal static int PortFor(string data)
+        {
+            int port;
+            string raw = Environment.GetEnvironmentVariable("CODOT_PORT");
+            if (String.IsNullOrWhiteSpace(raw))
+            {
+                try { raw = Regex.Match(File.ReadAllText(Path.Combine(data,"config.json")), @"""port""\s*:\s*(\d+)").Groups[1].Value; }
+                catch { }
+            }
+            return Int32.TryParse(raw, out port) && port > 0 && port < 65536 ? port : 4782;
+        }
+
+        internal static bool Healthy(string url, out bool enabled)
+        {
+            string body;
+            return ReadHealth(url, null, out enabled, out body);
+        }
+
+        private static bool ReadHealth(string url, string token, out bool enabled, out string body)
+        {
+            enabled = false;
+            body = null;
+            try
+            {
+                var req = (HttpWebRequest)WebRequest.Create(url + "/api/health");
+                req.Timeout = req.ReadWriteTimeout = 1200;
+                req.AllowAutoRedirect = false;
+                req.Proxy = null;
+                if (!String.IsNullOrEmpty(token)) req.Headers["Authorization"] = "Bearer " + token;
+                using (var resp = (HttpWebResponse)req.GetResponse())
+                using (var reader = new StreamReader(resp.GetResponseStream()))
+                {
+                    body = reader.ReadToEnd();
+                    enabled = body.Contains("\"codot_enabled\":true");
+                    return resp.StatusCode == HttpStatusCode.OK && body.Contains("\"service\":\"codot-dashboard\"");
+                }
+            }
+            catch { return false; }
+        }
 
         public TrayApp()
         {
@@ -37,12 +108,7 @@ namespace CoDotDesktop
                 : Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "codot");
             _tokenPath = Path.Combine(_dataDir, "auth.token");
             _spoolDir = Path.Combine(_dataDir, "spool");
-            string envPort = Environment.GetEnvironmentVariable("CODOT_PORT");
-            int parsedPort;
-            if (int.TryParse(envPort, out parsedPort) && parsedPort > 0 && parsedPort < 65536)
-            {
-                _port = parsedPort;
-            }
+            _port = PortFor(_dataDir);
             _baseUrl = "http://127.0.0.1:" + _port;
 
             _iconOn = CreateStatusIcon(Color.FromArgb(63, 185, 80), Color.FromArgb(13, 17, 23));
@@ -50,6 +116,23 @@ namespace CoDotDesktop
 
             _modeItem = new ToolStripMenuItem("CoDot 模式：检测中...");
             _modeItem.Click += (s, e) => ToggleMode();
+
+            string muted = Path.Combine(_dataDir, "tray-review.off");
+            _reminderItem = new ToolStripMenuItem("终审等待 30 秒后提醒") {
+                CheckOnClick = true, Checked = !File.Exists(muted)
+            };
+            _reminderItem.Click += (s, e) =>
+            {
+                try
+                {
+                    if (_reminderItem.Checked) File.Delete(muted);
+                    else File.WriteAllText(muted, "");
+                }
+                catch (Exception)
+                {
+                    ShowNotice(2500, "CoDot 终审提醒", "设置未能保存，本次运行仍然有效。", ToolTipIcon.Warning);
+                }
+            };
 
             var menu = new ContextMenuStrip();
             var openItem = new ToolStripMenuItem("打开 CoDot Dashboard");
@@ -70,6 +153,7 @@ namespace CoDotDesktop
 
             menu.Items.Add(openItem);
             menu.Items.Add(_modeItem);
+            menu.Items.Add(_reminderItem);
             menu.Items.Add(new ToolStripSeparator());
             menu.Items.Add(selfTestItem);
             menu.Items.Add(spoolItem);
@@ -85,6 +169,7 @@ namespace CoDotDesktop
                 Visible = true,
             };
             _trayIcon.DoubleClick += (s, e) => OpenDashboard();
+            _trayIcon.BalloonTipClicked += (s, e) => { if (_reviewBalloon) OpenDashboard(); };
 
             EnsureDaemonAndOpen();
 
@@ -111,27 +196,21 @@ namespace CoDotDesktop
 
         private void EnsureDaemonAndOpen()
         {
-            if (!CheckHealth())
-            {
-                StartDaemon();
-                for (int i = 0; i < 40; i++)
-                {
-                    if (CheckHealth()) break;
-                    Thread.Sleep(150);
-                }
-            }
-            SyncStatus();
             OpenDashboard();
+            SyncStatus();
         }
 
         private void StartDaemon()
         {
             try
             {
+                if (_daemonProcess != null && !_daemonProcess.HasExited) return;
                 string cliPath = Path.Combine(_appRoot, "src", "cli.mjs");
+                string nodePath = Path.Combine(_appRoot,"node-path.txt");
+                string node = File.Exists(nodePath) ? File.ReadAllText(nodePath).Trim() : "node";
                 var psi = new ProcessStartInfo
                 {
-                    FileName = "node",
+                    FileName = File.Exists(node) ? node : "node",
                     Arguments = "\"" + cliPath + "\" serve",
                     WorkingDirectory = _appRoot,
                     CreateNoWindow = true,
@@ -148,36 +227,33 @@ namespace CoDotDesktop
                 string msg = "无法启动 CoDot 后台服务（未找到 Node.js 或启动失败）。\n\n"
                     + "请确认已安装 Node.js >= 22.13（推荐 Node 24 LTS）并重启电脑或 Explorer 后再试。\n\n"
                     + "详情：" + ex.Message;
-                _trayIcon.ShowBalloonTip(4000, "CoDot 启动失败", "未找到可用的 Node.js (>= 22.13)。", ToolTipIcon.Error);
+                ShowNotice(4000, "CoDot 启动失败", "未找到可用的 Node.js (>= 22.13)。", ToolTipIcon.Error);
                 MessageBox.Show(msg, "CoDot Dashboard 启动失败", MessageBoxButtons.OK, MessageBoxIcon.Error);
             }
         }
 
         private bool CheckHealth()
         {
-            try
-            {
-                var req = (HttpWebRequest)WebRequest.Create(_baseUrl + "/api/health");
-                req.Timeout = 1000;
-                using (var resp = (HttpWebResponse)req.GetResponse())
-                using (var reader = new StreamReader(resp.GetResponseStream()))
-                {
-                    string body = reader.ReadToEnd();
-                    _daemonOnline = resp.StatusCode == HttpStatusCode.OK;
-                    _codotEnabled = body.IndexOf("\"codot_enabled\":true", StringComparison.OrdinalIgnoreCase) >= 0;
-                    return _daemonOnline;
-                }
-            }
-            catch
-            {
-                _daemonOnline = false;
-                return false;
-            }
+            return _daemonOnline = Healthy(_baseUrl, out _codotEnabled);
         }
 
-        private void SyncStatus()
+        private void ShowNotice(int duration, string title, string message, ToolTipIcon icon, bool review = false)
         {
-            CheckHealth();
+            _reviewBalloon = review;
+            _trayIcon.ShowBalloonTip(duration, title, message, icon);
+        }
+
+        private void SyncStatus(bool notify = true)
+        {
+            // Probe an unknown listener anonymously before sending any token.
+            string token = null, body;
+            if (_daemonOnline && _reminderItem.Checked && notify)
+            {
+                try { token = ReadToken(); }
+                catch (IOException) { }
+                catch (UnauthorizedAccessException) { }
+            }
+            _daemonOnline = ReadHealth(_baseUrl, token, out _codotEnabled, out body);
             if (!_daemonOnline)
             {
                 _trayIcon.Icon = _iconOff;
@@ -189,6 +265,9 @@ namespace CoDotDesktop
                 _trayIcon.Icon = _iconOn;
                 _trayIcon.Text = "CoDot Dashboard (ON)";
                 _modeItem.Text = "CoDot 模式：ON（点击关闭）";
+                long count = _reminder.DueCount(body, !String.IsNullOrEmpty(token), DateTime.UtcNow);
+                if (count > 0)
+                    ShowNotice(8000, "CoDot 终审提醒", count + " 项任务等待终审，点击打开看板。", ToolTipIcon.Info, true);
             }
             else
             {
@@ -236,12 +315,12 @@ namespace CoDotDesktop
                 }
                 bool next = !_codotEnabled;
                 ApiPost("/api/mode", "{\"enabled\":" + (next ? "true" : "false") + ",\"source\":\"tray\"}");
-                SyncStatus();
-                _trayIcon.ShowBalloonTip(1500, "CoDot Dashboard", "CoDot 模式已" + (next ? "开启 (ON)" : "关闭 (OFF)"), ToolTipIcon.Info);
+                SyncStatus(false);
+                ShowNotice(1500, "CoDot Dashboard", "CoDot 模式已" + (next ? "开启 (ON)" : "关闭 (OFF)"), ToolTipIcon.Info);
             }
             catch (Exception ex)
             {
-                _trayIcon.ShowBalloonTip(2500, "CoDot 操作失败", ex.Message, ToolTipIcon.Error);
+                ShowNotice(2500, "CoDot 操作失败", ex.Message, ToolTipIcon.Error);
             }
         }
 
@@ -250,12 +329,12 @@ namespace CoDotDesktop
             try
             {
                 ApiPost("/api/selftest", "{}");
-                _trayIcon.ShowBalloonTip(2000, "CoDot 回环自检", "已发送一单回环自检任务，请在仪表盘查看结果。", ToolTipIcon.Info);
+                ShowNotice(2000, "CoDot 回环自检", "已发送一单回环自检任务，请在仪表盘查看结果。", ToolTipIcon.Info);
                 OpenDashboard();
             }
             catch (Exception ex)
             {
-                _trayIcon.ShowBalloonTip(2500, "自检失败", ex.Message, ToolTipIcon.Warning);
+                ShowNotice(2500, "自检失败", ex.Message, ToolTipIcon.Warning);
             }
         }
 
@@ -264,24 +343,29 @@ namespace CoDotDesktop
             try
             {
                 ApiPost("/api/stop-all", "{\"reason\":\"Emergency stop from Windows tray\"}");
-                _trayIcon.ShowBalloonTip(2000, "CoDot 全部停工", "已向所有进行中的任务广播 CANCEL。", ToolTipIcon.Warning);
+                ShowNotice(2000, "CoDot 全部停工", "已向所有进行中的任务广播 CANCEL。", ToolTipIcon.Warning);
             }
             catch (Exception ex)
             {
-                _trayIcon.ShowBalloonTip(2500, "停工失败", ex.Message, ToolTipIcon.Error);
+                ShowNotice(2500, "停工失败", ex.Message, ToolTipIcon.Error);
             }
         }
 
         private void OpenDashboard()
         {
-            if (!_daemonOnline && !CheckHealth())
+            if (!CheckHealth())
             {
                 StartDaemon();
-                for (int i = 0; i < 30; i++)
+                for (int i = 0; i < 60; i++)
                 {
                     if (CheckHealth()) break;
                     Thread.Sleep(150);
                 }
+            }
+            if (!_daemonOnline)
+            {
+                MessageBox.Show("未能连接本机 CoDot。请检查端口 " + _port + " 是否被其他应用占用，然后在托盘重试。", "CoDot 启动提示");
+                return;
             }
             string token = ReadToken();
             string url = _baseUrl + "/#token=" + Uri.EscapeDataString(token);
@@ -401,11 +485,12 @@ namespace CoDotDesktop
                         string dataDir = !string.IsNullOrWhiteSpace(envData)
                             ? Path.GetFullPath(envData)
                             : Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "codot");
-                        int port = 4782;
-                        int parsedPort;
-                        if (int.TryParse(Environment.GetEnvironmentVariable("CODOT_PORT"), out parsedPort) && parsedPort > 0 && parsedPort < 65536)
+                        int port = TrayApp.PortFor(dataDir);
+                        bool enabled;
+                        if (!TrayApp.Healthy("http://127.0.0.1:" + port, out enabled))
                         {
-                            port = parsedPort;
+                            MessageBox.Show("请在系统托盘右键 CoDot，点击重启服务。","CoDot 暂未就绪");
+                            return;
                         }
                         string tokenPath = Path.Combine(dataDir, "auth.token");
                         string token = File.Exists(tokenPath) ? File.ReadAllText(tokenPath).Trim() : "";

@@ -1,12 +1,17 @@
 param(
-  [string]$CodexHome = (Join-Path $env:USERPROFILE ".codex"),
+  [string]$CodexHome = "",
   [string]$DataDir = "",
-  [int]$Port = 4782
+  [int]$Port = 0
 )
 
 $ErrorActionPreference = "Stop"
 
 $repoRoot = Split-Path -Parent $PSScriptRoot
+if (-not $CodexHome) {
+  $CodexHome = if ($env:CODEX_HOME) { $env:CODEX_HOME } else { Join-Path $env:USERPROFILE ".codex" }
+}
+$nodeFile = Join-Path $repoRoot "node-path.txt"
+$nodeBin = if (Test-Path -LiteralPath $nodeFile) { (Get-Content -LiteralPath $nodeFile -Raw -Encoding UTF8).Trim() } else { "node" }
 $srcPlugin = Join-Path $repoRoot "codex-plugin"
 $destPlugin = Join-Path $CodexHome "plugins\local\codot"
 
@@ -18,6 +23,12 @@ if (-not $DataDir) {
   }
 }
 
+if (-not $Port) {
+  $settings = Join-Path $DataDir "config.json"
+  if ($env:CODOT_PORT) { $Port = [int]$env:CODOT_PORT }
+  elseif (Test-Path -LiteralPath $settings) { $Port = [int](Get-Content -LiteralPath $settings -Raw -Encoding UTF8 | ConvertFrom-Json).port }
+  if (-not $Port) { $Port = 4782 }
+}
 if (Test-Path $destPlugin) {
   Remove-Item -Recurse -Force $destPlugin
 }
@@ -31,7 +42,7 @@ $escapedData = $DataDir.Replace("\", "/")
 $mcpObj = [ordered]@{
   mcpServers = [ordered]@{
     codot = [ordered]@{
-      command = "node"
+      command = $nodeBin
       args    = @("$escapedRoot/src/cli.mjs", "mcp")
       env     = [ordered]@{
         CODOT_DATA_DIR = $escapedData

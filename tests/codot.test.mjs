@@ -864,3 +864,22 @@ isolated('security & reliability guards: absolute paths, spool limits/auth, miss
     await new Promise((r) => server.close(r));
   }
 });
+
+test('MCP setup preserves commented manual headers, rejects partial markers and writes a working node path',()=>{
+  const env=makeTempEnv();
+  const configPath=path.join(env.dir,'config.toml');
+  try{
+    const manual='[mcp_servers.codot]  # configured by user\ncommand = "mine"\n[other]\nfoo = "bar"\n';
+    fs.writeFileSync(configPath,manual);
+    assert.equal(installCodexMcp(env.config,{configPath}).updated,false);
+    assert.equal(fs.readFileSync(configPath,'utf8'),manual);
+    installCodexMcp(env.config,{configPath,overwriteExisting:true,nodeCommand:process.execPath});
+    const changed=fs.readFileSync(configPath,'utf8');
+    assert.ok(changed.includes(process.execPath.split(path.sep).join('/')));
+    assert.ok(changed.includes('[other]'));
+    assert.equal(changed.split('[mcp_servers.codot]').length,2);
+    fs.writeFileSync(configPath,'# CODOT:MCP:START');
+    assert.throws(()=>installCodexMcp(env.config,{configPath}));
+    assert.equal(fs.readFileSync(configPath,'utf8'),'# CODOT:MCP:START');
+  }finally{env.store.close();fs.rmSync(env.dir,{recursive:true,force:true})}
+});

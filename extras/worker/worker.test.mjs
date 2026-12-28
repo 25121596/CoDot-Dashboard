@@ -1,0 +1,123 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+import { loadOrCreateConfig } from '../../src/core/config.mjs';
+import { runWorker, generate, readProfile } from './worker.mjs';
+import { createCodotServer } from '../../src/adapters/server.mjs';
+import http from 'node:http';
+import { CodotService } from '../../src/core/service.mjs';
+import { CodotStore } from '../../src/core/store.mjs';
+
+function makeEnv() {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'codot-sched-'));
+  const workspace = path.join(dir, 'workspace');
+  fs.mkdirSync(workspace, { recursive: true });
+  const config = loadOrCreateConfig({
+    dataDir: path.join(dir, 'data'),
+    port: 0,
+    workspaceRoot: workspace,
+    projectId: 'art-proj',
+  });
+  const store = new CodotStore(config.dbPath, config);
+  const service = new CodotService(config, store, {
+    codexUsageOptions: { sessionsDir: path.join(dir, 'empty-sessions') },
+  });
+  return { dir, workspace, config, store, service };
+}
+
+function scenario(name, check) {
+  test(name, async () => {
+    const env = makeEnv();
+    const {service:s, store:d} = env;
+    const create = (task_id, seat='worker-2', extra={}) => s.createTask({
+      task_id, objective:'work', assignees:[seat], allowed_paths:[task_id], ...extra,
+    }).task;
+    const send = (type, payload={}, revision=1) => s.sendMessage({
+      task_id:'A', revision, type, from:'worker-2', to:['commander'], payload,
+    });
+    const review = verdict => s.submitReview('A',{from:d.getTask('A').reviewer_id,verdict});
+    try { await check({ ...env, s,d,create,send,review }); }
+    finally { d.close(); fs.rmSync(env.dir,{recursive:true,force:true}); }
+  });
+}
+
+const job=(task_id,seat='auto',extra={})=>({task_id,assignees:[seat],objective:'work',allowed_paths:[task_id],...extra});
+const result=(s,task_id,from)=>s.sendMessage({task_id,revision:1,type:'RESULT',from,to:['commander'],
+  payload:{artifacts:[task_id+'.png'],evidence:'checked '+task_id}});
+
+
+const listen=async server=>{
+  await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
+  return 'http://127.0.0.1:'+server.address().port;
+};
+for(const protocol of ['chat','ollama'])scenario(protocol+' loopback runner checks authorization, returns text, sleeps and reports usage',async({s,d,config,dir,create})=>{
+  const calls=[];
+  const server=createCodotServer(config,s);
+  const model=http.createServer(async(req,res)=>{
+    let data='';for await(const b of req)data+=b;
+    calls.push(JSON.parse(data));
+    res.end(JSON.stringify({model:'test',choices:[{message:{content:'ok'}}],message:{content:'ok'},eval_count:5,prompt_eval_count:3}));
+  });
+  try{
+    const base=await listen(server);
+    const api=async(method,url,args)=>{
+      const r=await fetch(base+url,{method,headers:{Authorization:'Bearer '+config.token,'Content-Type':'application/json'},body:JSON.stringify(args)});
+      const j=await r.json();if(!r.ok)throw Error(j.message);return j;
+    };
+    const profile=path.join(dir,'profile.json');
+    const p={endpoint:await listen(model),protocol,model:'test',max_tokens:100,input_usd_per_million:1,output_usd_per_million:2};
+    fs.writeFileSync(profile,JSON.stringify({...p,endpoint:'https://example.invalid'}));
+    assert.throws(()=>readProfile(profile),/HTTPS/);
+    await assert.rejects(()=>generate({...p,remote:true},{objective:'private'}),/authorized/);
+    fs.writeFileSync(profile,JSON.stringify(p));
+    const agent='worker-2';
+    assert.equal(create('A',agent,{model:'test'}).status,'QUEUED');
+    s.setCodotEnabled(false);
+    await runWorker(api,{profile,agent,once:true});
+    assert.equal(calls.length,0);
+    s.setCodotEnabled(true);
+    await runWorker(api,{profile,agent,once:true});
+    assert.equal(calls.length,1);
+    assert.deepEqual(calls[0].messages,[{role:'user',content:'work'}]);
+    assert.equal(calls[0].max_tokens??calls[0].options.num_predict,100);
+    assert.equal(d.getTask('A').status,'PENDING_REVIEW');
+    assert.equal(s.insights().models[0].tokens,8);
+    assert.equal(s.insights().models[0].cost_usd,0.000013);
+    assert.equal(s.runtime.links().get(agent).state,'SLEEPING');
+  }finally{for(const x of [model,server]){x.closeAllConnections();x.close()}}
+});
+scenario('local visual runner requires tracked files in an explicit folder and refuses changed images',async({s,workspace,dir,create})=>{
+  const seat='worker-2',model='test';
+  const png=Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=','base64');
+  const file=path.join(workspace,'frame.png');
+  fs.writeFileSync(file,png);
+  const options={model,track_inputs:['frame.png']};
+  assert.equal(create('A',seat,options).status,'QUEUED');
+  let msg;
+  const server=http.createServer(async(req,res)=>{
+    let body='';for await(const b of req)body+=b;msg=JSON.parse(body).messages[0];
+    res.end(JSON.stringify({model,choices:[{message:{content:'checked'}}]}));
+  });
+  try{
+    const p={protocol:'chat',max_tokens:30,endpoint:await listen(server),model,image_root:workspace};
+    const profile=path.join(dir,'visual.json');
+    fs.writeFileSync(profile,JSON.stringify({...p,images_by_task:{A:['frame.png']}}));
+    const job={images:s.ledger.get('A',1)?.manifest.inputs,workspace,objective:'work'};
+    const api=async(method,url,args)=>{
+      if(url==='/api/pulse')return s.runtime.pulse(args);
+      if(url==='/api/detail'){
+        job.images=s.ledger.get('A',1).manifest.inputs;
+        return {task:s.store.getTask('A'),inputs:job.images};
+      }
+      return s.sendMessage(args,'runner');
+    };
+    await runWorker(api,{profile,agent:seat,once:true});
+    await assert.rejects(()=>generate({...p,image_root:path.join(dir,'data')},job),/outside/);
+    await assert.rejects(()=>generate({...p,remote:true},{...job,allow_remote:true}),/disabled/);
+    assert.equal(msg.content[1].image_url.url,'data:image/png;base64,'+png.toString('base64'));
+    fs.appendFileSync(file,'drift');
+    await assert.rejects(()=>generate(p,job),/changed/);
+  }finally{server.closeAllConnections();server.close()}
+});

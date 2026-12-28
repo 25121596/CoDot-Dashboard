@@ -9,9 +9,10 @@ const TOOLS = [
   }}},
   {
     name: 'codot_standby',
-    description: 'Wait for your next actionable notification without acknowledging it. Pass next_seq as after_seq on reconnect. Commander receives short milestones only. Fetch the local inbox file for full instructions.',
+    description: 'Wait for your next actionable notification without acknowledging it. Pass next_seq as after_seq on reconnect. Commander may set max_events=12 for a page of immediately available milestones (events and next_seq). Fetch the local inbox file for full instructions.',
     inputSchema: {type:'object',required:['seat'],properties:{
-      seat:{type:'string'},after_seq:{type:'integer'},timeout_ms:{type:'integer',maximum:120000}
+      seat:{type:'string'},after_seq:{type:'integer'},timeout_ms:{type:'integer',maximum:120000},max_events:{type:'integer',minimum:1,maximum:24},
+      claim_review:{type:'boolean',description:'Reviewer only. Claim the current first review when delivered. No verdict.'}
     }}
   },
   {
@@ -104,6 +105,8 @@ const TOOLS = [
       properties: {
         task_id: { type: 'string' },
         revision:{type:'integer'},
+        request_seq:{type:'integer',description:'Reviewer: sequence of the current REVIEW_REQUEST.'},
+        review_seq:{type:'integer',description:'Commander: sequence of the checked first verdict.'},
         verdict: { type: 'string', enum: ['PASS', 'REWORK', 'ESCALATE'] },
         from: { type: 'string' },
         evidence: { type: 'string' },
@@ -146,11 +149,12 @@ const TOOLS = [
   },
   {
     name: 'codot_cancel_task',
-    description: 'Broadcast CANCEL for a task.',
+    description: 'Cancel a task. Pass the observed revision to avoid cancelling a newer assignment.',
     inputSchema: {
       type: 'object',
       properties: {
         task_id: { type: 'string' },
+        revision: { type: 'integer' },
         reason: { type: 'string' },
       },
       required: ['task_id'],
@@ -159,10 +163,30 @@ const TOOLS = [
 ];
 
 const taskSchema=TOOLS.find(t=>t.name==='codot_create_task').inputSchema;
+const string={type:'string'},integer={type:'integer'},bool={type:'boolean'},strings={type:'array',items:string};
+Object.assign(taskSchema.properties,{kind:string,estimate_min:{type:'number'},model:string,effort:string,
+  allow_remote:bool,require_online:bool,track_inputs:strings,track_outputs:strings,cache_key:string,forbidden_paths:strings});
+const runtimeTools=[
+  ['connect','Connect the current project to the local dashboard. Pass its absolute workspace root. Reuses the existing project or registers a new one. Does not dispatch work.',
+    {workspace_root:string,project_id:string},['workspace_root']],
+  ['review_inbox','Review evidence without replaying the event log. Commander: pending finals, optional wait for the first one. Reviewer: current head only, explicitly claim with claim=true. Read full evidence if truncated. Never approves.',
+    {seat:string,project_id:string,task_ids:strings,claim:bool,limit:{type:'integer',minimum:1,maximum:24},timeout_ms:{type:'integer',minimum:0,maximum:120000}},['seat']],
+  ['brief','Default compact decision queue. Use after_seq for incremental events, resume for a checkpoint and recent results.',
+    {project_id:string,after_seq:integer,limit:integer,resume:bool}],
+  ['detail','Read one assignment and its evidence on demand.',{task_id:string},['task_id']],
+  ['checkpoint','Save project context and last processed cursor.',{project_id:string,goal:string,decisions:string,next:string,after_seq:integer},['project_id']],
+  ['pulse','Worker: register or renew readiness with returned session every 15s. Does not acknowledge tasks.',{seat:string,session:string,sleep:bool,effort:string},['seat']],
+  ['recover','Commander only. Reissue a stopped assignment under a new revision. Confirm all prior writers stopped first.',
+    {task_id:string,revision:integer,stopped:bool,assignees:strings},['task_id','revision','stopped']],
+  ['evidence','Recheck tracked input and output fingerprints and dependency revisions. Filter by file for downstream impact.',{project_id:string,file:string}],
+  ['reuse','Assigned worker: restore verified cached output after ACK and request independent review.',{task_id:string,revision:integer,seat:string},['task_id','revision','seat']]
+];
+for(const [name,description,properties,required=[]] of runtimeTools)
+  TOOLS.push({name:'codot_'+name,description,inputSchema:{type:'object',properties,required}});
 TOOLS.push(
   {name:'codot_create_batch',description:'Queue up to 24 new tasks together (balanced 12, eco 3). Use integrates on a separate build task to collect sibling results before joint review.',
    inputSchema:{type:'object',required:['tasks'],properties:{tasks:{type:'array',maxItems:24,items:{
-     type:'object',required:['task_id','objective'],properties:{...taskSchema.properties,integrates:{type:'array',items:{type:'string'}}}
+     type:'object',required:['task_id','objective'],properties:{...taskSchema.properties,prepare_for:string,precheck_of:string,integrates:{type:'array',items:{type:'string'}}}
    }}}}},
   {name:'codot_speed',description:'Set scheduling mode or project seat reservations, maximum and priority.',
    inputSchema:{type:'object',properties:{mode:{type:'string',enum:['turbo','balanced','eco']},project_id:{type:'string'},
@@ -174,6 +198,29 @@ TOOLS.push(
    inputSchema:{type:'object',required:['from','reviews'],properties:{from:{type:'string'},reviews:{type:'array',items:{
      ...TOOLS.find(t=>t.name==='codot_submit_review').inputSchema,required:['task_id','revision','verdict']}}}}}
 );
+
+// Keep write receipts small without changing the default wire format or
+// adding transport fields to task payloads and deduplication keys.
+const receiptTools=new Set(['codot_create_batch','codot_create_task','codot_send_message',
+  'codot_submit_review','codot_cancel_task']);
+for(const tool of TOOLS)if(receiptTools.has(tool.name)){
+  const schema=tool.inputSchema;
+  tool.inputSchema={...schema,properties:{...schema.properties,
+    compact:{type:'boolean',description:'Short receipt. Read evidence with codot_detail.'}}};
+}
+function receiptTask(task){
+  if(!task)return task;
+  const {task_id,revision,project_id,status,assignees,reviewer_id}=task;
+  return {task_id,revision,project_id,status,assignees,reviewer_id};
+}
+export function compactReceipt(result){
+  if(Array.isArray(result))return result.map(receiptTask);
+  const {task,message,queue,conflicts,...rest}=result;
+  return {...rest,task:receiptTask(task),
+    message:message && {seq:message.seq,type:message.type,message_id:message.message_id,
+      task_id:message.task_id,revision:message.revision},
+    queue:queue && {reason:queue.reason},conflicts:conflicts?.length?conflicts:undefined};
+}
 
 export function runMcpStdio(config) {
   const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
@@ -203,7 +250,7 @@ export function runMcpStdio(config) {
           result: {
             protocolVersion: PROTOCOL_VERSION,
             capabilities: { tools: {} },
-            serverInfo: { name: 'codot-dashboard', version: '0.2.5' },
+            serverInfo: { name: 'codot-dashboard', version: '0.3.0' },
           },
         });
       }
@@ -214,12 +261,16 @@ export function runMcpStdio(config) {
         return send({ jsonrpc: '2.0', id, result: {} });
       }
       if (method === 'tools/call') {
-        const result = await callTool(config, params?.name, params?.arguments || {});
+        const args={...params?.arguments};
+        const receipt=receiptTools.has(params?.name) && args.compact===true;
+        if(receiptTools.has(params?.name))delete args.compact;
+        const result = await callTool(config, params?.name, args);
+        const content=receipt?compactReceipt(result):result;
         return send({
           jsonrpc: '2.0',
           id,
           result: {
-            content: [{ type: 'text', text: JSON.stringify(result, null, 2) }],
+            content: [{ type: 'text', text: JSON.stringify(content, null, receipt||params.name==='codot_brief'||params.name==='codot_review_inbox'||params.name==='codot_standby'||args.compact===true?0:2) }],
           },
         });
       }
@@ -258,6 +309,8 @@ async function apiRequest(config, method, pathname, body) {
 }
 
 async function callTool(config, name, args) {
+  const endpoint=runtimeTools.find(([key])=>'codot_'+key===name);
+  if(endpoint)return apiRequest(config,'POST','/api/'+endpoint[0],args);
   switch (name) {
     case 'codot_create_batch':return apiRequest(config,'POST','/api/batch',{...args,source:'mcp'});
     case 'codot_speed':return apiRequest(config,'POST','/api/speed',args);
@@ -277,6 +330,8 @@ async function callTool(config, name, args) {
       return apiRequest(config, 'POST', '/api/messages', { ...args, source: 'mcp' });
     case 'codot_standby': {
       const q = new URLSearchParams({seat:args.seat,after_seq:String(args.after_seq||0),timeout_ms:String(args.timeout_ms||45000)});
+      if(args.claim_review===true)q.set('claim_review','1');
+      if(args.max_events!=null)q.set('max_events',String(args.max_events));
       return apiRequest(config,'GET','/api/standby?'+q);
     }
     case 'codot_wait_event': {
@@ -310,7 +365,7 @@ async function callTool(config, name, args) {
         config,
         'POST',
         `/api/tasks/${encodeURIComponent(args.task_id)}/cancel`,
-        { reason: args.reason, source: 'mcp' }
+        { reason: args.reason, revision:args.revision, source: 'mcp' }
       );
     default:
       throw new Error(`Unknown tool: ${name}`);

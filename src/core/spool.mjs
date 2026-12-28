@@ -67,6 +67,9 @@ export class SpoolWatcher {
         }
 
         try {
+          // A pulse left in the outbox during downtime is not a live connection.
+          if (parsed?.type==='PULSE' && Date.now()-stat.mtimeMs>=45000)
+            throw Error('Expired file heartbeat');
           this.service.sendMessage(parsed, 'spool');
           fs.renameSync(fullPath, path.join(this.processedDir, `${stamp}_${name}`));
         } catch (err) {

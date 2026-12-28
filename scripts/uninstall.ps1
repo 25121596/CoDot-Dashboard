@@ -1,20 +1,25 @@
 param(
   [string]$InstallDir = "$env:LOCALAPPDATA\Programs\codot",
-  [string]$CodexHome = (Join-Path $env:USERPROFILE ".codex"),
+  [string]$CodexHome = "",
   [switch]$RemoveData = $false,
   [switch]$Silent = $false
 )
 
 $ErrorActionPreference = "Stop"
 
+if (-not $CodexHome) {
+  $CodexHome = if ($env:CODEX_HOME) { $env:CODEX_HOME } else { Join-Path $env:USERPROFILE ".codex" }
+}
+
 # 1. Stop running CoDot tray & node serve daemon belonging to this installDir
-Get-Process -Name "CoDot" -ErrorAction SilentlyContinue | ForEach-Object {
+Get-Process -Name "CoDot" -ErrorAction SilentlyContinue |
+    Where-Object { $_.Path -eq (Join-Path $InstallDir 'dist\CoDot.exe') } | ForEach-Object {
   try { Stop-Process -Id $_.Id -Force -ErrorAction SilentlyContinue } catch {}
 }
 
-$escapedDir = [regex]::Escape($InstallDir.TrimEnd('\'))
+$escapedDir = [regex]::Escape((Join-Path $InstallDir 'src\cli.mjs'))
 Get-CimInstance Win32_Process -Filter "Name='node.exe'" -ErrorAction SilentlyContinue |
-  Where-Object { $_.CommandLine -and $_.CommandLine -match $escapedDir -and $_.CommandLine -match 'cli\.mjs\s+serve' } |
+  Where-Object { $_.CommandLine -and $_.CommandLine -match ('(?:^|\s)"?' + $escapedDir + '"?\s+serve(?:\s|$)') } |
   ForEach-Object {
     try { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue } catch {}
   }

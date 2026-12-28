@@ -114,6 +114,9 @@ export class CodotStore {
 
       CREATE INDEX IF NOT EXISTS idx_messages_task ON messages (task_id, seq);
       CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks (status, updated_at);
+      CREATE INDEX IF NOT EXISTS idx_tasks_project ON tasks (project_id, updated_at DESC, task_id DESC);
+      CREATE INDEX IF NOT EXISTS idx_messages_project ON messages (project_id, seq);
+      CREATE INDEX IF NOT EXISTS idx_messages_assign ON messages (timestamp,task_id,recipients_json) WHERE type='ASSIGN';
     `);
     this.db.exec(`CREATE TABLE IF NOT EXISTS review_claims (
       task_id TEXT PRIMARY KEY, revision INTEGER, seat TEXT, expires INTEGER, released INTEGER
@@ -212,13 +215,15 @@ export class CodotStore {
     return map;
   }
 
-  selectReviewerPool({ maxReviewers = this.getMaxReviewers(), excludeIds = [] } = {}) {
+  selectReviewerPool({ maxReviewers = this.getMaxReviewers(), excludeIds = [], links = this.links?.() } = {}) {
     const exclude = new Set(excludeIds.filter(Boolean));
     const agents = this.listAgents().filter((a) => a.role === 'reviewer' || a.role === 'worker');
 
     // Eligible: not excluded (author/assignee), not blocked, not busy with OTHER non-CoDot work,
     // and not currently executing/assigned a CoDot coding task.
     const eligible = agents.filter((a) => {
+      const link=links?.get(a.id);
+      if (link && (link.model!=='native'||['LOST','SLEEPING'].includes(link.state)))return false;
       if (exclude.has(a.id)) return false;
       if (a.status === 'BLOCKED' || a.activity_scope === 'BLOCKED') return false;
       if (a.status === 'BUSY_OTHER' || a.activity_scope === 'OTHER') return false;
@@ -228,8 +233,10 @@ export class CodotStore {
       return true;
     });
 
-    // Always prefer reviewer-1 first, then idle workers in slot order.
+    // Prefer a listening reviewer. Keep the traditional order for legacy clients.
     eligible.sort((a, b) => {
+      const ready=Number(!!links?.get(b.id)?.connected)-Number(!!links?.get(a.id)?.connected);
+      if(ready)return ready;
       if (a.role === 'reviewer' && b.role !== 'reviewer') return -1;
       if (b.role === 'reviewer' && a.role !== 'reviewer') return 1;
       return String(a.slot).localeCompare(String(b.slot), undefined, { numeric: true });
@@ -242,7 +249,8 @@ export class CodotStore {
     const rows=this.db.prepare(`SELECT DISTINCT j.value AS id FROM messages m,json_each(m.recipients_json) j
       WHERE m.task_id=? AND m.type='ASSIGN' UNION SELECT DISTINCT sender FROM messages
       WHERE task_id=? AND type='RESULT'`).all(task.task_id,task.task_id);
-    return [task.author_id,...task.assignees,...rows.map(r=>r.id)].filter(Boolean);
+    const reuse=this.db.prepare("SELECT value FROM meta WHERE key=?").get('reuse:'+task.task_id);
+    return [task.author_id,...task.assignees,...rows.map(r=>r.id),...JSON.parse(reuse?.value||'[]')].filter(Boolean);
   }
 
   speed() {
@@ -278,15 +286,21 @@ export class CodotStore {
   }
 
   isReviewHead(task) {
-    return this.db.prepare(`SELECT t.task_id FROM tasks t LEFT JOIN review_claims c
+    if(task?.status!=='PENDING_REVIEW'||!task.reviewer_id||task.reviewer_id==='waiting')return false;
+    const now=Date.now();
+    if(this.db.prepare(`SELECT 1 FROM review_claims WHERE task_id=? AND revision=? AND seat=?
+        AND (released=1 OR expires<=?)`).get(task.task_id,task.revision,task.reviewer_id,now))return false;
+    const head=this.db.prepare(`SELECT t.task_id,t.revision FROM tasks t LEFT JOIN review_claims c
       ON c.task_id=t.task_id AND c.revision=t.revision AND c.seat=t.reviewer_id AND c.released=0 AND c.expires>?
       WHERE t.status='PENDING_REVIEW' AND t.reviewer_id=? ORDER BY c.expires IS NULL,t.created_at,t.task_id LIMIT 1`)
-      .get(Date.now(),task.reviewer_id)?.task_id===task.task_id;
+      .get(now,task.reviewer_id);
+    return head?.task_id===task.task_id&&head.revision===task.revision;
   }
 
   pickBestReviewer(task, extraExclude = []) {
     const excludeIds = this.participants(task).concat(extraExclude);
-    const pool = this.selectReviewerPool({ maxReviewers: this.getMaxReviewers(), excludeIds });
+    const links=this.links?.();
+    const pool = this.selectReviewerPool({ maxReviewers: this.getMaxReviewers(), excludeIds, links });
     if (pool.length === 0) {
       return null;
     }
@@ -295,58 +309,102 @@ export class CodotStore {
     if (task.status === 'PENDING_REVIEW' && task.reviewer_id) {
       loads.set(task.reviewer_id, Math.max(0, (loads.get(task.reviewer_id) || 0) - 1));
     }
-    const sorted = [...pool].sort((a, b) => {
-      const la = loads.get(a.id) || 0;
-      const lb = loads.get(b.id) || 0;
-      if (la !== lb) return la - lb;
-      if (a.role === 'reviewer' && b.role !== 'reviewer') return -1;
-      if (b.role === 'reviewer' && a.role !== 'reviewer') return 1;
-      return String(a.slot).localeCompare(String(b.slot), undefined, { numeric: true });
-    });
-    return sorted[0].id;
+    // The pool already provides stable role and slot tie-breakers.
+    pool.sort((a,b)=>Number(!!links?.get(b.id)?.connected)-Number(!!links?.get(a.id)?.connected) ||
+      (loads.get(a.id)||0)-(loads.get(b.id)||0));
+    return pool[0].id;
+  }
+
+  pendingReviewHistory(groups) {
+    const requests=new Map(), previews=new Map();
+    // Only the latest request starts a deadline. A reminder does not reset it.
+    // Do not keep rotating the same revision between unresponsive peers.
+    for(const m of this.db.prepare(`SELECT t.task_id,m.type,m.timestamp,
+      json_extract(m.recipients_json,'$[0]') AS seat FROM tasks t JOIN messages m
+      ON m.task_id=t.task_id AND m.revision=t.revision WHERE t.status='PENDING_REVIEW'
+      AND m.type IN ('REVIEW_REQUEST','REVIEW_RELEASE','REVIEW_PREVIEW') ORDER BY m.seq`).all()){
+      if(m.type==='REVIEW_PREVIEW'){previews.set(m.task_id,m.seat);continue;}
+      const tried=requests.get(m.task_id)?.tried||new Set();
+      if(m.type==='REVIEW_REQUEST')tried.add(m.seat);
+      requests.set(m.task_id,{seat:m.type==='REVIEW_REQUEST'?m.seat:null,at:Date.parse(m.timestamp),tried});
+    }
+    // Preview is only a tie-breaker on the first formal handoff. After a
+    // timeout, finishing the new head must not restore the old preview seat.
+    for(const id of previews.keys()){
+      const group=groups.get(id);
+      if(!group || [group.build,...group.tasks].some(t=>t.status!=='PENDING_REVIEW'||requests.get(t.task_id)?.tried.size))
+        previews.delete(id);
+    }
+    return {requests,previews};
   }
 
   rebalanceReviews() {
-    const cap = this.speed().parallel;
+    const {parallel:cap,mode}=this.speed();
+    const timeout=mode==='turbo'?45000:90000;
     const executing = this.db.prepare(`SELECT count(DISTINCT j.value) n FROM tasks t,json_each(t.assignees_json) j
       WHERE t.status IN ('ASSIGNED','RUNNING','REWORK')`).get().n;
     const maxReviewers = Math.min(this.getMaxReviewers(),Math.max(0,cap-executing));
     const pending = this.db
-      .prepare("SELECT * FROM tasks WHERE status = 'PENDING_REVIEW' ORDER BY created_at ASC, task_id ASC")
+      .prepare("SELECT task_id,revision,reviewer_id,assignees_json,author_id FROM tasks WHERE status = 'PENDING_REVIEW' ORDER BY created_at ASC, task_id ASC")
       .all()
       .map(hydrateTask);
 
     const loads = new Map();
     const moves = [];
 
-    const groups = this.reviewGroups();
-    const claims = new Map(this.db.prepare('SELECT * FROM review_claims').all().map(c=>[c.task_id,c]));
-    const now = Date.now();
-    const claim = t => {
-      const c = claims.get(t.task_id);
-      return c?.revision === t.revision && (c.seat === t.reviewer_id ||
-        (t.reviewer_id==='waiting' && c.expires+60000>now)) ? c : null;
+    const groups = pending.length?this.reviewGroups():new Map();
+    // Availability is stable for the entire synchronous rebalance. Filter authors
+    // per item but avoid querying all six agents again for every pending review.
+    const links=pending.length?this.links?.():null;
+    const online=a=>!!links?.get(a.id)?.connected;
+    const candidates=pending.length?this.selectReviewerPool({maxReviewers:6,links}):[];
+    const claims = new Map(this.db.prepare(`SELECT c.* FROM tasks t JOIN review_claims c
+      ON c.task_id=t.task_id AND c.revision=t.revision WHERE t.status='PENDING_REVIEW'`).all().map(c=>[c.task_id,c]));
+    const {requests,previews}=pending.length?this.pendingReviewHistory(groups):{};
+    const now=Date.now();
+    // Keep a recently served long poll's queue stable between polls. A free
+    // substitute, by contrast, must be actively waiting or heartbeating.
+    const recent=a=>links?.get(a.id)?.seen>now-45000;
+    const available=a=>online(a)||(loads.has(a.id)&&recent(a));
+    const locked=t=>{
+      const c=claims.get(t.task_id);
+      return !!c&&c.seat===t.reviewer_id&&!c.released&&c.expires>now;
     };
-    const locked = t => t.reviewer_id!=='waiting' && claim(t)?.expires > now && !claim(t).released;
     pending.sort((a,b)=>Number(locked(b))-Number(locked(a)));
     const owners = new Map();
     for (const task of pending) {
       const group = groups.get(task.task_id);
       const excludeIds = this.reviewExclusions(task,group);
-      const all = this.selectReviewerPool({maxReviewers:6,excludeIds});
-      const c = claim(task);
-      const unavailable = c && (c.released || c.expires<=now);
-      const pool = all.filter(a => (!unavailable || a.id!==c.seat) &&
-        (loads.size<maxReviewers || loads.has(a.id) || (locked(task) && a.id===c.seat)));
-      const rank = a => {
-        if (locked(task) && a.id===task.reviewer_id) return -100;
-        if (owners.get(group)===a.id) return -50;
-        return (loads.get(a.id)||0)*10 + (a.id===task.reviewer_id ? 0 : 1);
-      };
-      pool.sort((a,b)=>rank(a)-rank(b));
-      const chosen = group && !group.ready ? 'waiting' : pool[0]?.id || 'waiting';
+      const c = claims.get(task.task_id);
+      const held=locked(task);
+      const cooling = c && !held && (c.seat===task.reviewer_id || now<c.expires+(c.released?0:60000));
+      const pool = candidates.filter(a=>!excludeIds.includes(a.id) && (!cooling || a.id!==c.seat) &&
+        (loads.size<maxReviewers || loads.has(a.id)));
+      const request=requests.get(task.task_id);
+      const prior=pool.find(a=>a.id===task.reviewer_id);
+      const head=prior && request?.seat===prior.id && prior.current_task_id===task.task_id;
+      const owner=group && owners.get(group);
+      let chosen='waiting';
+      if(!group || group.ready){
+        // A real claim survives a temporary disconnect. A long poll that just
+        // returned also gets a chance to claim before another poll takes over.
+        if(held&&!excludeIds.includes(c.seat))chosen=c.seat;
+        else if(owner&&pool.some(a=>a.id===owner))chosen=owner;
+        else if(head && (online(prior) || recent(prior))){
+          const next=now-request.at>=timeout && pool.find(a=>online(a)&&!request.tried.has(a.id)&&
+            !loads.has(a.id)&&!a.current_task_id);
+          chosen=next?.id||prior.id;
+        }else{
+          const preview=group && previews.get(group.build.task_id);
+          const rank=a=>(loads.get(a.id)||0)*10 + (a.id===preview?-1:a.id===task.reviewer_id?0:1);
+          pool.sort((a,b)=>Number(available(b))-Number(available(a))||rank(a)-rank(b));
+          chosen=pool[0]?.id||'waiting';
+        }
+      }
       if (group && chosen!=='waiting') owners.set(group,chosen);
-      if (chosen!==task.reviewer_id && c && !unavailable)
+      // Retain release cooldowns across moves. Clear one before inviting its
+      // original seat back, otherwise isReviewHead would reject the fresh offer.
+      if(c && (held ? c.seat!==chosen : c.seat===chosen))
         this.db.prepare('DELETE FROM review_claims WHERE task_id=?').run(task.task_id);
       if(chosen!=='waiting') loads.set(chosen, (loads.get(chosen) || 0) + 1);
 
@@ -372,8 +430,10 @@ export class CodotStore {
   syncReviewerAgentStates() {
     const pendingByReviewer = new Map();
     const pending = this.db
-      .prepare("SELECT task_id, title, project_id, reviewer_id FROM tasks WHERE status = 'PENDING_REVIEW' ORDER BY created_at,task_id")
-      .all();
+      .prepare(`SELECT t.task_id,t.title,t.project_id,t.reviewer_id FROM tasks t LEFT JOIN review_claims c
+        ON c.task_id=t.task_id AND c.revision=t.revision AND c.seat=t.reviewer_id AND c.released=0 AND c.expires>?
+        WHERE t.status='PENDING_REVIEW' ORDER BY c.expires IS NULL,t.created_at,t.task_id`)
+      .all(Date.now());
 
     for (const row of pending) {
       if (!pendingByReviewer.has(row.reviewer_id)) pendingByReviewer.set(row.reviewer_id, []);
@@ -386,12 +446,13 @@ export class CodotStore {
       if (a.activity_scope === 'OTHER' || ['ASSIGNED','RUNNING','BLOCKED'].includes(a.status)) continue;
       if (assigned.length > 0) {
         const first = assigned[0];
+        const label=assigned.length===1?`首轮验收：${first.title}`:`首轮验收（${assigned.length}单）：${first.title} 等`;
+        if(a.status==='REVIEWING'&&a.activity_scope==='CODOT'&&a.current_task_id===first.task_id&&
+           a.activity_label===label&&a.activity_project===first.project_id)continue;
         this.updateAgent(a.id, {
           status: 'REVIEWING',
           activity_scope: 'CODOT',
-          activity_label: assigned.length === 1
-            ? `首轮验收：${first.title}`
-            : `首轮验收（${assigned.length}单）：${first.title} 等`,
+          activity_label: label,
           activity_project: first.project_id,
           current_task_id: first.task_id,
         });
@@ -414,7 +475,16 @@ export class CodotStore {
     };
   }
 
-  listProjects(tasks = this.listTasks()) {
+  // Single-project validation is on every message path, including batch dispatch.
+  projectRoot(id) {
+    const current=this.getWorkspace();
+    if(id===current.project_id)return current.workspace_root;
+    const saved=this.getMeta('project:'+id);
+    if(saved)return JSON.parse(saved).workspace_root;
+    return this.db.prepare('SELECT workspace_root FROM tasks WHERE project_id=? ORDER BY updated_at DESC,task_id DESC LIMIT 1').get(id)?.workspace_root;
+  }
+
+  listProjects(tasks = null) {
     const projects = new Map();
     const add = ({project_id, workspace_root}) => {
       if (!projects.has(project_id)) projects.set(project_id,
@@ -424,6 +494,19 @@ export class CodotStore {
     add(this.getWorkspace());
     for (const row of this.db.prepare("SELECT value FROM meta WHERE key LIKE 'project:%' ORDER BY updated_at DESC").all())
       add(JSON.parse(row.value));
+    if(!tasks){
+      // Counts need no task body or evidence. Resolve legacy roots in the same
+      // order as listTasks() in case a project has since moved.
+      const rows=this.db.prepare(`SELECT project_id,COUNT(*) total,
+        SUM(status='DONE') done,SUM(status='BLOCKED') blocked,SUM(status='QUEUED') queued,
+        SUM(status NOT IN ('DONE','CANCELLED')) active
+        FROM tasks GROUP BY project_id ORDER BY MAX(updated_at) DESC`).all();
+      for(const row of rows){
+        const item=projects.get(row.project_id)||add({...row,workspace_root:this.projectRoot(row.project_id)});
+        Object.assign(item,row);
+      }
+      return [...projects.values()];
+    }
     for (const t of tasks) {
       const item = add(t);
       item.total++;
@@ -435,9 +518,9 @@ export class CodotStore {
     return [...projects.values()];
   }
 
-  setWorkspace({ project_id, workspace_root }) {
+  setWorkspace({ project_id, workspace_root },retainPrevious=true) {
     const prev = this.getWorkspace();
-    this.setMeta('project:' + prev.project_id, JSON.stringify(prev));
+    if(retainPrevious)this.setMeta('project:' + prev.project_id, JSON.stringify(prev));
     if (project_id) this.setMeta('project_id', String(project_id).trim());
     if (workspace_root) this.setMeta('workspace_root', path.resolve(String(workspace_root)));
     return this.getWorkspace();
@@ -481,6 +564,28 @@ export class CodotStore {
   getTask(taskId) {
     const row = this.db.prepare('SELECT * FROM tasks WHERE task_id = ?').get(taskId);
     return row ? hydrateTask(row) : null;
+  }
+
+  countOpenTasks(project){
+    const where="status NOT IN ('DONE','CANCELLED')";
+    return project?this.db.prepare('SELECT count(*) n FROM tasks WHERE project_id=? AND '+where).get(project).n
+      :this.db.prepare('SELECT count(*) n FROM tasks WHERE '+where).get().n;
+  }
+
+  listTaskSummaries(project,includeClosed=false){
+    const where=[],args=[];
+    if(project){where.push('project_id=?');args.push(project)}
+    if(!includeClosed)where.push("status NOT IN ('DONE','CANCELLED')");
+    const rows=this.db.prepare(`SELECT task_id,revision,project_id,title,status,reviewer_id,last_review_verdict,
+      assignees_json,substr(risks,1,160) risks FROM tasks ${where.length?'WHERE '+where.join(' AND '):''}
+      ORDER BY updated_at DESC,task_id DESC`).all(...args);
+    return rows.map(({assignees_json,...r})=>({...r,assignees:JSON.parse(assignees_json)}));
+  }
+
+  listOpenTasks() {
+    return this.db.prepare(`SELECT * FROM tasks WHERE status IN
+      ('QUEUED','ASSIGNED','RUNNING','REWORK','BLOCKED','PENDING_REVIEW','PENDING_FINAL')
+      ORDER BY updated_at DESC,task_id DESC`).all().map(hydrateTask);
   }
 
   listTasks() {
@@ -553,7 +658,7 @@ export class CodotStore {
     const messageId = envelope.message_id || `msg_${crypto.randomUUID()}`;
     const timestamp = envelope.timestamp || new Date().toISOString();
     const recipients = Array.isArray(envelope.to) ? envelope.to : [envelope.to].filter(Boolean);
-    const dedupKey = ['PROGRESS','WAKE','REVIEW_REQUEST','REVIEW_RELEASE','TASK_CLOSED','ACK_TIMEOUT'].includes(envelope.type)
+    const dedupKey = ['PROGRESS','WAKE','REVIEW_REQUEST','REVIEW_RELEASE','TASK_CLOSED','ACK_TIMEOUT','REVIEW_PREVIEW','REVIEW_NUDGE','FINAL_REMINDER'].includes(envelope.type)
       ? `${envelope.project_id}|${envelope.task_id}|${envelope.revision}|${envelope.type}|${envelope.from}|${messageId}`
       : `${envelope.project_id}|${envelope.task_id}|${envelope.revision}|${envelope.type}|${envelope.from}`;
 
@@ -600,7 +705,7 @@ export class CodotStore {
     const now = msg.timestamp;
 
     // Keep late receipts in the audit log without resurrecting the task.
-    if (['WAKE','REVIEW_REQUEST','REVIEW_RELEASE','TASK_CLOSED','ACK_TIMEOUT'].includes(msg.type)) return existing;
+    if (['WAKE','REVIEW_REQUEST','REVIEW_RELEASE','TASK_CLOSED','ACK_TIMEOUT','REVIEW_PREVIEW','REVIEW_NUDGE','FINAL_REMINDER'].includes(msg.type)) return existing;
     if (existing && (msg.revision < existing.revision ||
         (msg.type !== 'ASSIGN' && (msg.revision !== existing.revision ||
           ['CANCELLED','DONE'].includes(existing.status))))) return existing;
@@ -919,9 +1024,9 @@ export class CodotStore {
       );
   }
 
-  computePathConflicts() {
+  computePathConflicts(focus=null,tasks=this.listOpenTasks()) {
     const activeStatuses = new Set(['QUEUED','ASSIGNED', 'RUNNING', 'PENDING_REVIEW', 'PENDING_FINAL', 'REWORK']);
-    const active = this.listTasks().filter((t) => activeStatuses.has(t.status) && t.allowed_paths.length > 0);
+    const active = tasks.filter((t) => activeStatuses.has(t.status) && t.allowed_paths.length > 0);
     const locks = [];
     const conflicts = [];
 
@@ -940,10 +1045,13 @@ export class CodotStore {
       }
     }
 
-    for (let i = 0; i < locks.length; i++) {
-      for (let j = i + 1; j < locks.length; j++) {
-        const a = locks[i];
-        const b = locks[j];
+    // On a receipt only the changed task's conflicts are returned. Keep
+    // the original order of each pair without comparing unrelated locks.
+    const targets=focus?locks.flatMap((l,i)=>l.task_id===focus?[i]:[]):null;
+    for (const i of targets||locks.keys()) {
+      for (let j = focus?0:i+1; j < locks.length; j++) {
+        const a = locks[Math.min(i,j)];
+        const b = locks[Math.max(i,j)];
         if (a.task_id === b.task_id) continue;
         if (pathsOverlap(a.normalized, b.normalized)) {
           conflicts.push({
@@ -971,7 +1079,7 @@ export class CodotStore {
     const tasks = this.listTasks();
     const messages = this.listMessages({ limit: 150 });
     const agents = this.listAgents();
-    const { locks, conflicts } = this.computePathConflicts();
+    const { locks, conflicts } = this.computePathConflicts(null,tasks);
     const loads = this.getReviewerLoadMap();
     const activeReviewers = [...loads.entries()].filter(([id])=>id!=='waiting')
       .sort((a, b) => b[1] - a[1])

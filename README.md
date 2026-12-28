@@ -1,20 +1,44 @@
-# CoDot Dashboard v0.2.5
+# CoDot Dashboard v0.3.0
 
-> **【我们认为，5小时额度就应该能使用5小时】**  
-> 仍在为codex额度不足而烦恼？还在被5小时限制所禁锢？总在抱怨Dot空有额度无法真正干活？或许你需要......
+在 Codex 里交代任务，用一个本地看板查看多个项目、执行席和验收进度。支持查看 5 小时和 7 天用量、按项目停工、断线恢复。看板沿用单个本地服务，无需下载 AI 模型。
 
-轻量、零外部依赖的**本地多代理中转与可视化仪表盘**，面向 **Codex（指挥）× Dots 本体（纯传话）× 1 号（首验）+ 2–6 号（执行）** 协作流。
+### [下载 Windows 正式版 ↓](https://github.com/25121596/CoDot-Dashboard/releases/latest)
 
-- **只监测 + 可终止，派工与验收全回 Codex**；
-- **内置真实 Codex 用量与 5h/7d 配额监控**（只读增量扫描 `~/.codex/sessions/**/*.jsonl`）；
-- **首次打开自动注入当前版本宪章**，支持从 GitHub Release **一键更新软件与宪章**；
-- **一键安装器 `CoDot-Setup-v0.2.5.exe`**：双击即可完成安装、桌面/开始菜单快捷方式、**自动安全配置 Codex MCP** 与插件暂存。
+[Linux 与 macOS](#unix-quickstart) · [其他下载与校验值](https://github.com/25121596/CoDot-Dashboard/releases/latest) · [使用手册](docs/v0.3.0.md)
 
-> 配套通用宪章见 [CHARTER.md](CHARTER.md)（v0.2.5），架构说明见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)。
+以下步骤适用于 v0.3.0。若发布页显示较早版本，可按[该版说明](https://github.com/25121596/CoDot-Dashboard/releases/latest)安装，或从[本分支源码构建](#build-from-source)体验新功能。
+
+1. **下载**发布页 Assets 中的 `CoDot-Setup-v版本号.exe`。Windows 只需要这一个文件。`CoDot.exe` 是托盘程序，不能单独安装。
+2. **双击并确认安装**。看板会自动打开。已有可用的 Node.js 会直接复用，缺少时安装器会在确认后下载并校验专用运行文件。首次补齐需要联网。
+3. **连接项目**。打开 Codex 的项目对话。如果安装时 Codex 已经在运行，先重启一次。在看板「快速开始」点「复制接入指令」，粘贴到对话并发送。看到「项目已接入」即可确认连接成功。
+
+![首次启动时的快速开始面板](https://raw.githubusercontent.com/25121596/CoDot-Dashboard/main/.github/assets/quick-start.png)
+
+**准备好开始协作了吗？** 看板会显示实际在线待命席位。已有执行端时，可以直接在 Codex 里说「用 CoDot 检查这个项目的测试覆盖情况，只给建议，不修改文件」。尚未接入 Dot 时，点「复制 Dot 指令」，发给有本机文件权限的 Dot。执行席需要由你自己的客户端提供。单独安装看板不会创建六个代理或自动唤醒休眠中的客户端。
+
+<details>
+<summary>首次打开遇到问题</summary>
+
+- **找不到 codot_connect**　先点「快速开始」中的「自动配置」（未配置时显示），重启 Codex，再打开项目对话。已有手动配置时请在「接入配置」核对路径，自动安装会保留手动设置。
+- **浏览器让我输入令牌**　从桌面快捷方式或托盘菜单重新打开，启动器会自动带入本机凭据。不要把令牌发给别人。
+- **0 席在线**　说明尚未收到有效监听或心跳。请让执行客户端访问看板标出的本机收件箱。回环自检只验证本地中转。
+- **下载运行环境失败**　可自行安装支持内置 SQLite 的 Node.js 24，再双击原安装器。已有 Node.js 时安装器无需下载运行文件。
+
+</details>
+
+[协作宪章](CHARTER.md) · [架构说明](docs/ARCHITECTURE.md)
 
 ---
 
-## 0.2.5 流水线调度
+## 0.3.0 轻量看板与协作恢复
+
+首页按需展示项目决策、席位连接和交接记录。依赖图、时间线、效率分析、证据核对及完整日志分开加载。连续消息合并刷新，返回后台标签页时自动同步。指挥端可只取新增事件和精简回执，需要验收时再调取原始证据。默认安装沿用一个本地服务，无需模型或额外依赖。
+
+**验收不必等整批交齐。** 极速模式下，空闲的独立席可以在联合构建期间只读预阅。首验完成即通知指挥端，打开总览即可看到谁在等、等了多久、哪些后续任务会解锁。Windows 托盘在终审积压 30 秒后提醒，可在菜单关闭。「复制 Codex 核验指令」只带任务标识，指挥端仍逐项核对成果并决定。
+
+详见 [使用说明与派工示例](docs/v0.3.0.md)，包含简报、检查点、断线恢复、并行预核、历史调度和可选证据复用。
+
+## 流水线调度
 
 默认启用极速模式。通过看板顶部选择模式，设置随服务重启保留。切换不会抢占已经开始的工作。
 
@@ -42,7 +66,7 @@
 
 ### 首验与调度接口
 
-- `codot_review_claim` 传入 task_id、revision、seat 和最新 REVIEW_REQUEST 的 request_seq（standby 返回的 next_seq）。action 为 claim 时认领或续期 10 分钟，release 时主动释放。长任务须在到期前续期。失去资格、到期或释放后可重新派发。读取通知本身不会代替确认。
+- `codot_review_claim` 传入 task_id、revision、seat 和最新 REVIEW_REQUEST 的 request_seq（使用 standby 的 request_seq，提醒消息的 next_seq 仅用于续读）。action 为 claim 时认领或续期 10 分钟，release 时主动释放。长任务须在到期前续期。失去资格、到期或释放后可重新派发。读取通知本身不会代替确认。
 - `codot_review_batch` 传入 from 和 reviews，按当前队首顺序逐条提供 task_id、revision、verdict 和证据。逐条检查返回值，部分成功时仅重试未通过的项。指挥端使用独立的终审调用。
 - `codot_speed` 设置 mode，或传入 project_id、priority、min、max。使用 `codot_status` 检查 speed 和项目列表。
 - 对应 HTTP POST 接口为 `/api/batch`、`/api/review-claim`、`/api/review-batch`、`/api/speed`。升级后重启后台与 MCP 连接以载入新工具。
@@ -55,29 +79,20 @@
 - 同一轮就绪任务按优先级、等待时间及解除阻塞的收益排序，在六席上组合分配，保留更高优先级任务。已派发任务不抢占。点名超时改派保留人数和技能要求。
 - 执行席提交 `BLOCKED` 时可填写 `payload.block_kind` 为 `ERROR` 或 `AWAITING_EVIDENCE`。终审返工自动生成下一修订并排队，执行席等待新 `ASSIGN`。终审通过需要本修订的成果及独立首验记录。
 
-## Windows 一键安装（推荐）
+## 安装细节
 
-从 [GitHub Release](https://github.com/25121596/CoDot-Dashboard/releases/latest) 下载 **`CoDot-Setup-v0.2.5.exe`**，双击运行即可（需要 Node.js >= 22.13，推荐 Node 24 LTS）：
+Windows 安装器将程序写入 `%LOCALAPPDATA%\Programs\codot`，创建桌面和开始菜单快捷方式，配置 Codex MCP，暂存本地插件。首次向已有配置追加托管区块前会创建备份。自定义 Codex 目录可用 `CODEX_HOME` 指定。升级前先等正在运行的工作结束，再运行新安装器。
 
-也可以一行命令安装：
+<a id="unix-quickstart"></a>
 
-- **Windows PowerShell**：`irm https://github.com/25121596/CoDot-Dashboard/releases/latest/download/install.ps1 | iex`
-- **macOS / Linux**：`curl -fsSL https://github.com/25121596/CoDot-Dashboard/releases/latest/download/install.sh | sh`
+## Linux 与 macOS 快速安装
 
-1. 解压安装到 `%LOCALAPPDATA%\Programs\codot\` 并加入 User `PATH`；
-2. 创建桌面与开始菜单快捷方式 **CoDot Dashboard**；
-3. 自动备份 `~/.codex/config.toml` 后写入 `[mcp_servers.codot]`（若你已手动配置过，则保留原配置不覆盖）；
-4. 暂存 Codex 原生插件包至 `~/.codex/plugins/local/codot`；
-5. 自动启动托盘 App 并注入 `v0.2.5` 宪章。
+请先准备 Node.js 22.13 或更高版本，推荐 24。运行以下命令安装并启动看板。
 
----
-
-## 关于唤醒 Dot（Wakeup Ping）
-
-- **状态、任务信封、代码、数据与审计日志** 100% 留在本机（`127.0.0.1` + SQLite + Spool + 共享目录）。
-- **休眠唤醒**：若执行端平台（如 Dot）处于休眠状态且不监听本地文件事件，需要由用户自行配置**极简唤醒邮件**（仅发不含代码/正文的 `[CoDot][WAKE]` 通知），醒来后再从本地 `spool/inbox/` 或 MCP/CLI 读取任务。
-
----
+```sh
+curl -fsSL https://github.com/25121596/CoDot-Dashboard/releases/latest/download/install.sh | sh
+"$HOME/.local/bin/codot" ui
+```
 
 ## Linux 安装与使用
 
@@ -121,13 +136,16 @@ codot doctor       # 环境、浏览器、托盘、systemd 与服务体检
 
 ---
 
+<a id="build-from-source"></a>
+
 ## 从源码构建与发布
 
 ```powershell
 npm test                                                         # 运行全部测试
 powershell -ExecutionPolicy Bypass -File .\scripts\build-installer.ps1  # 构建 CoDot.exe + zip + CoDot-Setup.exe
-git tag v0.2.5 && git push --tags                                # 触发 GitHub Actions 自动发版
 ```
+
+双击 `dist/CoDot-Setup-v0.3.0.exe` 安装本地构建。维护者推送匹配版本号的标签时，GitHub Actions 会自动发布。
 
 ## License
 
