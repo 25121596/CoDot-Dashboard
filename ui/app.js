@@ -1,8 +1,11 @@
 import { setupFlow, createRefreshQueue } from './flow.js';
+import { quotaWindows, seatCounts, taskStage, verificationHTML, workLabels } from './readings.js';
 const STATUS_LABELS = {
   QUEUED: '排队中', IDLE: '空闲',
-  ASSIGNED: '待接收',
-  RUNNING: 'CoDot 执行中',
+  ASSIGNED: '等待接单',
+  RUNNING: '已接单或有进度',
+  WAITING_TEAM: '已交付，等待同组',
+  STOPPING: '等待停写确认',
   DISPATCHING: '派工中',
   ROUTING: '纯透传路由',
   REVIEWING: '验收中',
@@ -26,6 +29,7 @@ const LANES = [
 let token = bootstrapToken();
 let state = null;
 let projectFilter = sessionStorage.getItem('codot_project') || '';
+let historyCursors = [null];
 let loading = null;
 let reconnectTimer = 0;
 let reconnectDelay = 1000;
@@ -33,7 +37,7 @@ const updates = createRefreshQueue(() => {
   if (!document.hidden && token) refreshQuietly();
 });
 const projectQuery = () => projectFilter ? '?project_id=' + encodeURIComponent(projectFilter) : '';
-async function fetchDashboard() {
+async function fetchDashboard(cursors = historyCursors) {
   // A user action can supersede a pending view immediately. SSE updates wait for
   // the active request to finish and merge into one trailing snapshot.
   loading?.abort();
@@ -42,14 +46,20 @@ async function fetchDashboard() {
   try {
     const query = new URLSearchParams(projectQuery());
     const view = updateFlow.view();
-    if (view !== 'classic') query.set('view', view);
+    query.set('view', view);
+    if (view === 'classic' && cursors.at(-1)) query.set('cursor',cursors.at(-1));
     const signal = AbortSignal.any([request.signal, AbortSignal.timeout(15000)]);
     const next = await api('GET', '/api/state' + (query.size ? '?' + query : ''), undefined, signal);
     if (loading !== request) return false;
     if (projectFilter && !next.projects.some(p => p.project_id === projectFilter)) {
       projectFilter = '';
+      historyCursors = [null];
       sessionStorage.removeItem('codot_project');
       return fetchDashboard();
+    }
+    if (view === 'classic' && cursors !== historyCursors) {
+      historyCursors = cursors;
+      expandedDone = true;
     }
     state = next;
     updateFlow(next);
@@ -66,6 +76,7 @@ async function fetchDashboard() {
 }
 async function selectProject(id) {
   projectFilter = id;
+  historyCursors = [null];
   for (const control of ['project-stop','project-default','limits-open','btn-connect']) $(control).disabled = true;
   $('flow-content').inert = true;
   document.querySelector('.main-grid').inert = true;
@@ -78,6 +89,7 @@ async function selectProject(id) {
 
 let eventSource = null;
 let activeTaskId = null;
+let activeRevision = null;
 
 const $ = (id) => document.getElementById(id);
 
@@ -139,7 +151,7 @@ async function api(method, path, body, signal) {
   }
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
-    throw new Error(data.message || `HTTP ${res.status}`);
+    throw Object.assign(new Error(data.message || `HTTP ${res.status}`),{code:data.error,status:res.status});
   }
   return data;
 }
@@ -208,10 +220,10 @@ function connectSse() {
   };
 }
 
-async function refreshQuietly() {
+async function refreshQuietly(cursors) {
   try {
     const last = state;
-    if (!await fetchDashboard()) return;
+    if (!await fetchDashboard(Array.isArray(cursors) ? cursors : undefined)) return;
     $('auth-gate').classList.add('hidden');
     render();
     if (activeTaskId && state.latest_seq !== last?.latest_seq) renderTaskDetail(activeTaskId);
@@ -233,6 +245,16 @@ $('sync-retry').onclick = () => {
   refreshQuietly();
 };
 
+// Leave space for the task lanes on short displays. A manual choice lasts
+// across project changes and incoming updates.
+function showRoster(open) {
+  $('roster-grid').hidden=!open;
+  $('roster-toggle').textContent=open?'收起全局席位':'展开全局席位';
+  $('roster-toggle').setAttribute('aria-expanded',String(open));
+}
+$('roster-toggle').onclick=()=>showRoster($('roster-grid').hidden);
+if (globalThis.matchMedia?.('(max-height: 900px), (max-width: 1080px)')?.matches) showRoster(false);
+
 let expandedDone=false;
 const historyStorageKey='codot.hiddenDone.v1';
 let hiddenDone=new Set();
@@ -252,11 +274,19 @@ function saveHistory() {
 $('history-toggle').onclick=()=>{expandedDone=!expandedDone;render();};
 $('history-clear').onclick=()=>{
   const {done}=historyView(state.tasks,hiddenDone,true);
-  if(done.length && confirm('从本机看板清除 '+done.length+' 条已完成任务（含折叠项）？可恢复，保留审计记录。')){
+  if(done.length && confirm('隐藏当前页的 '+done.length+' 条已完成任务（含折叠项）？可恢复，保留审计记录。')){
     done.forEach(t=>hiddenDone.add(doneKey(t)));saveHistory();
   }
 };
 $('history-restore').onclick=()=>{state.tasks.forEach(t=>hiddenDone.delete(doneKey(t)));saveHistory();};
+$('history-next').onclick=()=>{
+  if(!state.history?.next_cursor || loading)return;
+  refreshQuietly([...historyCursors,state.history.next_cursor]);
+};
+$('history-prev').onclick=()=>{
+  if(historyCursors.length<2 || loading)return;
+  refreshQuietly(historyCursors.slice(0,-1));
+};
 
 function render() {
   if (!state) return;
@@ -291,12 +321,19 @@ function render() {
   $('project-stop').disabled = !selected?.active;
   $('workspace-pill').textContent = `默认 · ${state.project_id} · ${state.workspace_root}`;
   renderSettings();
+  const stops = state.pending_stops || state.flow?.pending_stops || [];
+  const pending = $('stop-banner');
+  pending.classList.toggle('hidden', !stops.length);
+  pending.innerHTML = stops.length ? `<strong>等待停写确认 · ${stops.length} 席</strong>
+    ${stops.map(row => `<div>${esc(row.project_id)} / ${esc(row.task_id)} · r${esc(row.revision)} · ${esc(row.seat)}
+      ${esc([...new Set([...(row.allowed_paths||[]),...(row.track_outputs||[]),...(row.resource_locks||[])])].join('、'))}</div>`).join('')}
+    请在 Codex 核实对应席位已停写，再用 <code>codot_confirm_stopped</code> 确认。` : '';
   if(state.flow){
     $('conflict-banner').classList.add('hidden');
     return;
   }
   const rp = state.reviewer_pool || { max_reviewers: 3, queued_reviews: 0 };
-  $('metrics-summary').textContent = `待审 ${rp.queued_reviews} · 活跃审核席 ${(rp.active_reviewers || []).length}/${rp.max_reviewers} · ${state.tasks.length} 任务 · Seq ${state.latest_seq}`;
+  $('metrics-summary').textContent = `待审 ${rp.queued_reviews} · 活跃审核席 ${(rp.active_reviewers || []).length}/${rp.max_reviewers} · ${sum('total')} 任务 · Seq ${state.latest_seq}`;
   document.querySelectorAll('#reviewer-seg .seg-btn').forEach((btn) => {
     btn.classList.toggle('active', Number(btn.getAttribute('data-rev-max')) === Number(rp.max_reviewers));
   });
@@ -305,7 +342,8 @@ function render() {
 
   // Summary strip KPIs
   const subAgents = state.agents.filter((a) => a.role === 'worker' || a.role === 'reviewer');
-  const onCodot = subAgents.filter((a) => a.activity_scope === 'CODOT' || ['ASSIGNED', 'RUNNING', 'REVIEWING'].includes(a.status));
+  const seats = state.presence || [];
+  const totals = seatCounts(seats);
   const onOther = subAgents.filter((a) => a.activity_scope === 'OTHER' || a.status === 'BUSY_OTHER');
   const blockedAgents = state.agents.filter(a => !a.current_task_id && (!state.selected_project || a.activity_project === state.selected_project) && (a.status === 'BLOCKED' || a.activity_scope === 'BLOCKED'));
   const activeTasks = state.tasks.filter((t) => !['DONE', 'CANCELLED'].includes(t.status));
@@ -324,7 +362,8 @@ function render() {
     overallClass = 'is-danger';
     overallSub = `${blockedAgents.length + errorBlockedCount} 个受阻 · ${state.conflicts.length} 冲突${awaitingEvidenceCount ? ` · ${awaitingEvidenceCount} 待证据` : ''}`;
   } else if (activeTasks.length > 0) {
-    overallText = '协同运行中';
+    overallText = activeTasks.every(t=>t.status==='ASSIGNED') ? '等待接单'
+      : activeTasks.every(t=>t.status==='QUEUED') ? '等待调度' : '有待处理任务';
     overallClass = awaitingEvidenceCount > 0 ? 'is-warn' : 'is-ok';
     overallSub = `${activeTasks.length} 个活跃任务${awaitingEvidenceCount ? `（含 ${awaitingEvidenceCount} 单待证据）` : '流转中'}`;
   }
@@ -335,10 +374,10 @@ function render() {
       <span class="kpi-value">${esc(overallText)}</span>
       <span class="kpi-sub">${esc(overallSub)}</span>
     </div>
-    <div class="kpi-card ${onCodot.length ? 'is-ok' : ''}">
-      <span class="kpi-label">CoDot 执行中子代理</span>
-      <span class="kpi-value">${onCodot.length} / ${subAgents.length}</span>
-      <span class="kpi-sub">${onCodot.length ? esc(onCodot.map((a) => a.label).join('、')) : '暂无执行中的 CoDot 任务'}</span>
+    <div class="kpi-card ${totals.executing ? 'is-ok' : ''}">
+      <span class="kpi-label">CoDot 执行中 · 已接单且有进度</span>
+      <span class="kpi-value">${totals.executing} / ${subAgents.length}</span>
+      <span class="kpi-sub">等待接单 ${totals.waiting} · 已接单 ${totals.accepted} · 首验已认领 ${totals.claimed}</span>
     </div>
     <div class="kpi-card ${onOther.length ? 'is-warn' : ''}">
       <span class="kpi-label">做其他工作中的子代理</span>
@@ -348,7 +387,7 @@ function render() {
     <div class="kpi-card ${state.conflicts.length || blockedAgents.length ? 'is-danger' : ''}">
       <span class="kpi-label">活跃任务 / 冲突</span>
       <span class="kpi-value">${activeTasks.length} / ${state.conflicts.length}</span>
-      <span class="kpi-sub">累计已完成 ${state.tasks.filter((t) => t.status === 'DONE').length} 单</span>
+      <span class="kpi-sub">累计已完成 ${sum('done')} 单</span>
     </div>
   `;
 
@@ -369,15 +408,21 @@ function render() {
 
   const pool=state.pool||{seats:[],jobs:[],queue:[]};
   const {done,shown,older}=historyView(state.tasks,hiddenDone,expandedDone);
-  $('pool-summary').textContent='动态调度 · '+pool.seats.filter(a=>a.free).length+'/'+pool.seats.length+' 席空闲 · '+pool.queue.length+' 排队';
+  $('pool-summary').textContent=`在线 ${totals.online} · 可接单 ${totals.ready} · 排队 ${pool.queue.length}`;
+  const hasPages=Boolean(state.history?.next_cursor || historyCursors.length>1);
+  for (const id of ['history-prev','history-next','history-page']) $(id).hidden=!hasPages;
+  $('history-prev').disabled=historyCursors.length<2;
+  $('history-next').disabled=!state.history?.next_cursor;
+  $('history-page').textContent=`历史第 ${historyCursors.length} 页`;
   $('history-toggle').hidden=!older;
-  $('history-toggle').textContent=expandedDone?'收起较早任务':'展开更早完成的 '+older+' 条';
+  $('history-toggle').textContent=expandedDone?'收起本页':'展开本页另 '+older+' 条';
   $('history-clear').disabled=!done.length;
   $('history-restore').hidden=!state.tasks.some(t=>hiddenDone.has(doneKey(t)));
   // Roster cards with explicit CoDot vs OTHER activity description
   $('roster-grid').innerHTML = state.agents
     .map((a) => {
       const seat=pool.seats.find(x=>x.id===a.id);
+      const presence=seats.find(x=>x.id===a.id);
       const reviewLoad = reviewLoadMap.get(a.id) || 0;
       const isOther = a.activity_scope === 'OTHER' || a.status === 'BUSY_OTHER';
       const isBlocked = a.status === 'BLOCKED' || a.activity_scope === 'BLOCKED';
@@ -389,9 +434,11 @@ function render() {
 
       const statusText = !enabled && !isOther
         ? '已暂停'
-        : (STATUS_LABELS[a.status] || a.status);
+        : (workLabels[presence?.work_state] || STATUS_LABELS[a.status] || a.status);
 
       let activityText = a.activity_label || '';
+      if (presence?.work_state === 'ACKNOWLEDGED') activityText='已接单，等待首次进度';
+      if (presence?.work_state === 'REVIEW_PENDING') activityText='等待认领首验，请检查收件箱';
       if (activityText && a.activity_project) activityText = a.activity_project + ' · ' + activityText;
       if (!activityText) {
         if (a.role === 'relay') activityText = '纯透传总线（不制作、不决策）';
@@ -413,7 +460,7 @@ function render() {
               <span class="dot ${esc(isOther ? 'BUSY_OTHER' : a.status)}"></span>
               <span>${esc(statusText)}</span>
             </span>
-            <span class="agent-seen">${state.waiting_seats?.includes(a.id) ? '监听已连接' : esc(formatAgo(a.last_seen))}</span>
+            <span class="agent-seen">${presence ? (presence.connected?'在线':'未确认在线') : esc(formatAgo(a.last_seen))}</span>
           </div>
           <div class="agent-activity">${esc(activityText)}</div>
           ${seat?`<div class="small muted pool-tags">D≤${seat.max_difficulty} · ${esc(seat.tags.join(' / '))}</div>`:''}
@@ -454,15 +501,16 @@ function render() {
               const firstPath = t.allowed_paths?.[0] || '';
               const isAwaitingEv = t.status === 'BLOCKED' && t.block_kind === 'AWAITING_EVIDENCE';
               const statusBadgeClass = isAwaitingEv ? 'AWAITING_EVIDENCE' : t.status;
-              const statusBadgeLabel = isAwaitingEv ? '待证据' : (STATUS_LABELS[t.status] || t.status);
+              const statusBadgeLabel = isAwaitingEv ? '待证据' : t.status==='RUNNING'
+                ? taskStage(t.task_id,seats) : (STATUS_LABELS[t.status] || t.status);
               return `
-                <article class="task-card ${hasConflict ? 'conflict' : ''}" data-task-id="${esc(t.task_id)}">
+                <article class="task-card ${hasConflict ? 'conflict' : ''}" data-task-id="${esc(t.task_id)}" data-revision="${esc(t.revision)}">
                   <div class="task-meta">
                     <span class="task-id">${esc(t.project_id)} · ${esc(t.task_id)} · r${t.revision}</span>
                     <span class="badge badge-${esc(statusBadgeClass)}">${esc(statusBadgeLabel)}</span>
                   </div>
                   <div class="task-title">${esc(t.title)}</div>
-                  ${job?`<div class="small muted pool-tags">${esc(job.reason)}</div>`:''}
+                  ${t.hint || job?.reason ? `<div class="small muted pool-tags">${esc(t.hint||job.reason)}</div>`:''}
                   <div class="task-tags">
                     ${t.assignees.map((id) => `<span class="badge">${esc(id)}</span>`).join('')}
                     ${(job?.resource_locks || []).map((l) => `<span class="badge badge-LOCK">锁:${esc(l)}</span>`).join('')}
@@ -490,10 +538,10 @@ function render() {
     : msgs
         .map((m) => {
           const p = m.payload || {};
-          const summary = p.title || p.evidence || p.notes || p.reason || p.risks || p.objective || '';
+          const summary = m.summary || p.title || p.evidence || p.notes || p.reason || p.risks || p.objective || '';
           const timeStr = fmtLocalTime(m.timestamp);
           return `
-            <div class="feed-item" data-task-id="${esc(m.task_id)}">
+            <div class="feed-item" data-task-id="${esc(m.task_id)}" data-revision="${esc(m.revision)}">
               <div class="feed-head">
                 <div>
                   <span class="badge badge-${esc(m.type)}">${esc(m.type)}</span>
@@ -594,62 +642,37 @@ function renderCodexUsageBar() {
     return;
   }
 
-  const p = u.rate_limits?.primary;
-  const s = u.rate_limits?.secondary;
-  const nowSec = Math.floor(Date.now() / 1000);
-  const pExpired = Boolean(p && (p.expired || (p.resets_at && nowSec >= p.resets_at)));
-  const sExpired = Boolean(s && (s.expired || (s.resets_at && nowSec >= s.resets_at)));
-  const pPct = p ? (pExpired ? 0 : Math.min(100, Math.round(p.used_percent))) : null;
-  const sPct = s ? (sExpired ? 0 : Math.min(100, Math.round(s.used_percent))) : null;
-  const pLastPct = p ? Math.round(p.last_reported_used_percent ?? p.used_percent ?? 0) : null;
-  const sLastPct = s ? Math.round(s.last_reported_used_percent ?? s.used_percent ?? 0) : null;
-  const todayTotal = u.today?.total_tokens || 0;
-  const cacheRate = u.today?.input_tokens > 0
-    ? Math.round((u.today.cached_input_tokens / u.today.input_tokens) * 100)
-    : 0;
+  const windows=quotaWindows(u);
+  const windowCard=w=>{
+    if (!w) return '';
+    const sub=Number.isFinite(w.sample) ? '采样 '+fmtLocalDateTime(w.sample).slice(5) : '无采样时间';
+    const reset=w.reset && w.percent != null ? ' · '+fmtReset(w.reset/1000) : '';
+    return `<div class="usage-item">
+      <div class="usage-top"><span class="muted">Codex ${esc(w.label)} · 已用</span>
+        <span class="usage-val">${esc(w.value)}</span></div>
+      ${w.percent == null ? '' : `<div class="${meterClass(w.percent)}"><span style="width:${w.percent}%"></span></div>`}
+      <div class="usage-sub" title="${esc(sub+reset)}">${esc(sub+reset)}</div>
+    </div>`;
+  };
+  const today = u.today?.calls > 0 ? fmtTokens(u.today.total_tokens) : '未采样';
+  const recent = u.last_7d?.calls > 0 ? fmtTokens(u.last_7d.total_tokens) : '未采样';
   const delta = u.codot_on_delta_tokens;
-  const pSub = !p
-    ? '无数据'
-    : pExpired
-      ? `已于 ${fmtLocalTime(p.resets_at * 1000).slice(0, 5)} 重置（上次 ${pLastPct}%）`
-      : fmtReset(p.resets_at);
-  const sSub = !s
-    ? '无数据'
-    : sExpired
-      ? `已重置（上次 ${sLastPct}%）`
-      : fmtReset(s.resets_at);
-
   bar.innerHTML = `
     <div class="usage-item">
       <div class="usage-top">
-        <span class="muted">Codex 今日用量 (${esc((u.today_key || '').slice(5))})</span>
-        <span class="usage-val">${esc(fmtTokens(todayTotal))}</span>
+        <span class="muted">Codex 全局 · 今日 tokens</span>
+        <span class="usage-val">${esc(today)}</span>
       </div>
-      <div class="usage-sub">缓存命中 ${cacheRate}% · 输出 ${esc(fmtTokens(u.today?.output_tokens || 0))} · 近7天 ${esc(fmtTokens(u.last_7d?.total_tokens || 0))}</div>
+      <div class="usage-sub">本机会话日志 · 近 7 天 ${esc(recent)}</div>
     </div>
     <div class="usage-item">
       <div class="usage-top">
-        <span class="muted">本次 CoDot ON 增量</span>
-        <span class="usage-val">${delta !== null && delta !== undefined ? `+${esc(fmtTokens(delta))}` : '—'}</span>
+        <span class="muted">开启期间全局增量</span>
+        <span class="usage-val">${Number.isFinite(delta) ? `+${esc(fmtTokens(delta))}` : '—'}</span>
       </div>
-      <div class="usage-sub">${u.codot_on_since ? `自 ${esc(fmtLocalDateTime(u.codot_on_since).slice(5))} 起累计` : 'CoDot 关闭中'}</div>
+      <div class="usage-sub">${u.codot_on_since ? '含其他 Codex 会话，仅供参考' : 'CoDot 关闭中'}</div>
     </div>
-    <div class="usage-item">
-      <div class="usage-top">
-        <span class="muted">5h 配额窗口</span>
-        <span class="usage-val">${pPct !== null ? `${pPct}%` : '—'}</span>
-      </div>
-      <div class="${meterClass(pPct || 0)}"><span style="width:${pPct || 0}%"></span></div>
-      <div class="usage-sub">${esc(pSub)}</div>
-    </div>
-    <div class="usage-item">
-      <div class="usage-top">
-        <span class="muted">7d 配额窗口</span>
-        <span class="usage-val">${sPct !== null ? `${sPct}%` : '—'}</span>
-      </div>
-      <div class="${meterClass(sPct || 0)}"><span style="width:${sPct || 0}%"></span></div>
-      <div class="usage-sub">${esc(sSub)}${u.rate_limits?.plan_type ? ` · ${esc(u.rate_limits.plan_type)}` : ''} · 自动轮询15s</div>
-    </div>
+    ${windows.map(windowCard).join('') || '<div class="usage-item muted small">Codex 配额未采样</div>'}
     <div class="btn-row">
       <button type="button" class="btn btn-sm" id="btn-open-usage">明细</button>
       <button type="button" class="btn btn-sm" id="btn-refresh-usage">刷新</button>
@@ -672,14 +695,17 @@ function renderUsageModal() {
   }
   const maxDay = Math.max(1, ...(u.by_day || []).map((d) => d.total_tokens || 0));
   body.innerHTML = `
+    <div class="sub-block">本机 Codex 会话日志包含其他项目与会话。开启期间的增量仅供全局参考，无法据此推算本单消耗、节省量或 Dot 余额。
+      ${u.codot_on_since ? `<div class="muted small">本次开启于 ${esc(fmtLocalDateTime(u.codot_on_since))}</div>` : ''}
+    </div>
     <div class="sub-block">
       <h4>近 7 天 Codex Token 趋势</h4>
       <div class="day-bars">
         ${(u.by_day || []).map((d) => {
-          const pct = Math.max(4, Math.round(((d.total_tokens || 0) / maxDay) * 100));
+          const pct = d.calls ? Math.round(d.total_tokens / maxDay * 100) : 0;
           return `
-            <div class="day-col" title="${esc(d.day)}: ${esc((d.total_tokens || 0).toLocaleString())}">
-              <span class="day-lbl">${esc(fmtTokens(d.total_tokens))}</span>
+            <div class="day-col" title="${esc(d.day)} · ${d.calls ? esc(d.total_tokens.toLocaleString()) : '未采样'}">
+              <span class="day-lbl">${d.calls ? esc(fmtTokens(d.total_tokens)) : '—'}</span>
               <div class="day-bar" style="height:${pct}%"></div>
               <span class="day-lbl">${esc(d.day.slice(5))}</span>
             </div>
@@ -688,7 +714,7 @@ function renderUsageModal() {
       </div>
     </div>
     <div class="sub-block">
-      <h4>按模型汇总（最近 30 天）</h4>
+      <h4>按模型汇总（可识别模型的本机会话记录）</h4>
       <table class="usage-table">
         <thead><tr><th>模型</th><th>调用</th><th>Input</th><th>Cached</th><th>Output</th><th>Reasoning</th><th>Total</th></tr></thead>
         <tbody>
@@ -716,7 +742,7 @@ async function refreshCodexUsage() {
     if (state) state.codex_usage = usage;
     renderCodexUsageBar();
     if (!$('modal-usage').classList.contains('hidden')) renderUsageModal();
-    toast('已刷新 Codex 真实用量');
+    toast('已刷新 Codex 本机日志');
   } catch (err) {
     toast(`刷新失败：${err.message}`);
   }
@@ -724,8 +750,9 @@ async function refreshCodexUsage() {
 
 $('btn-refresh-usage-modal').onclick = () => refreshCodexUsage();
 
-function openTaskDetail(taskId) {
+function openTaskDetail(taskId,revision=null) {
   activeTaskId = taskId;
+  activeRevision = revision;
   $('detail-title').textContent = taskId;
   $('detail-body').textContent = '正在加载…';
   $('detail-actions').replaceChildren();
@@ -736,21 +763,25 @@ function openTaskDetail(taskId) {
 async function renderTaskDetail(taskId) {
   const project=state?.selected_project;
   const seq=state?.latest_seq;
+  const revision=activeRevision;
+  const current=()=>activeTaskId===taskId && activeRevision===revision &&
+    project===state?.selected_project && seq===state?.latest_seq;
   let detail;
-  if(state?.flow){
-    try{detail=await api('POST','/api/detail',{task_id:taskId})}
-    catch(err){
-      if(activeTaskId===taskId&&seq===state?.latest_seq){
-        $('detail-body').textContent='暂时无法读取任务详情 · '+err.message;
-        $('detail-actions').innerHTML='<button id="detail-retry" class="btn">重新加载</button>';
-        $('detail-retry').onclick=()=>openTaskDetail(taskId);
-      }
-      return;
+  try {
+    detail=await api('POST','/api/detail',{task_id:taskId,revision:revision ?? undefined,...(project ? {project_id:project} : {})});
+  } catch(err) {
+    if(current()){
+      const stale=err.code==='STALE_REVISION' || (revision && err.status===409);
+      $('detail-body').textContent=stale ? '任务修订已变化。请核对最新修订后再操作。' : '暂时无法读取任务详情 · '+err.message;
+      $('detail-actions').innerHTML='<button id="detail-retry" class="btn">'+(stale?'查看最新修订':'重新加载')+'</button>';
+      $('detail-retry').onclick=()=>openTaskDetail(taskId,stale ? null : revision);
     }
-    if(activeTaskId!==taskId||state?.selected_project!==project||seq!==state?.latest_seq)return;
+    return;
   }
-  const t = detail?.task||state?.tasks?.find((x) => x.task_id === taskId);
+  if(!current())return;
+  const t = detail?.task;
   if (!t) return;
+  activeRevision=t.revision;
   $('detail-title').textContent = `${t.task_id} · r${t.revision} — ${t.title}`;
 
   const taskMsgs = (detail?.recent||state?.messages || []).filter((m) => m.task_id === taskId);
@@ -769,12 +800,9 @@ async function renderTaskDetail(taskId) {
       <h4>允许修改路径（allowed_paths）</h4>
       <div>${t.allowed_paths.length ? t.allowed_paths.map((p) => `<code>${esc(p)}</code>`).join(' ') : '<span class="muted">未限定</span>'}</div>
     </div>
-    ${t.artifacts.length ? `<div class="sub-block"><h4>产物路径（Artifacts）</h4><div>${t.artifacts.map((p) => `<div><code>${esc(p)}</code></div>`).join('')}</div></div>` : ''}
-    ${t.evidence ? `<div class="sub-block"><h4>证据（Evidence）</h4><pre class="code-box">${esc(t.evidence)}</pre></div>` : ''}
-    ${t.last_review_notes ? `<div class="sub-block"><h4>验收结论（${esc(t.last_review_by)} · ${esc(t.last_review_verdict)}）</h4><div>${esc(t.last_review_notes)}</div></div>` : ''}
-    ${t.risks ? `<div class="sub-block"><h4>不足 / 风险 / 阻塞</h4><div>${esc(t.risks)}</div></div>` : ''}
+    ${verificationHTML(detail,esc,fmtLocalDateTime)}
     <div class="sub-block">
-      <h4>消息历史（${taskMsgs.length}）</h4>
+      <h4>最近消息与本次验收记录（${taskMsgs.length}）</h4>
       <div class="kv-box">
         ${taskMsgs.map((m) => `<div><span class="badge badge-${esc(m.type)}">${esc(m.type)}</span> <code>${esc(m.from)} → ${esc(m.to.join(','))}</code> <span class="muted small">r${m.revision} · ${esc(fmtLocalDateTime(m.timestamp))}</span></div>`).join('')}
       </div>
@@ -842,16 +870,20 @@ async function updateSpeed(settings) {
 $('speed').onchange=e=>updateSpeed({mode:e.target.value});
 $('limits-open').onclick=()=>{
   const id=state.selected_project;
-  $('limits-title').textContent=id+' · 执行席配额';
+  $('limits-title').textContent=id+' · 配额与在线要求';
   $('limits-form').dataset.project=id;
-  const limits=state.speed.projects[id]||{priority:0,min:0,max:6};
+  const limits={priority:0,min:0,max:6,...state.speed.projects[id]};
+  const project=state.projects.find(p=>p.project_id===id);
   for (const key of ['priority','min','max']) $('limits-'+key).value=limits[key];
+  for (const key of ['require_online','require_review_online'])
+    $('limits-'+key).checked=Boolean(project?.[key]??limits[key]);
   $('limits-dialog').showModal();
 };
 $('limits-close').onclick=()=>$('limits-dialog').close();
 $('limits-form').onsubmit=e=>{
   e.preventDefault();
   updateSpeed({project_id:e.target.dataset.project,priority:+$('limits-priority').value,
+    require_online:$('limits-require_online').checked,require_review_online:$('limits-require_review_online').checked,
     min:+$('limits-min').value,max:+$('limits-max').value});
 };
 $('project-add').onclick = () => editProject(null);
@@ -1062,7 +1094,7 @@ document.addEventListener('click', (e) => {
   }
   const taskCard = e.target.closest?.('[data-task-id]');
   if (taskCard) {
-    openTaskDetail(taskCard.getAttribute('data-task-id'));
+    openTaskDetail(taskCard.getAttribute('data-task-id'),Number(taskCard.getAttribute('data-revision')) || null);
   }
 });
 

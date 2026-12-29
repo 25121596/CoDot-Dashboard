@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { createCodotServer } from './adapters/server.mjs';
 import { runMcpStdio } from './adapters/mcp.mjs';
+import { deepseek } from './adapters/deepseek.mjs';
 import { APP_ROOT } from './core/charter.mjs';
 import { defaultCodexSessionsDir } from './core/codexUsage.mjs';
 import { getCodexMcpStatus, installCodexMcp } from './core/mcpSetup.mjs';
@@ -21,14 +22,7 @@ import { CodotStore } from './core/store.mjs';
 
 const args = process.argv.slice(2);
 const command = (args[0] && !args[0].startsWith('--')) ? args[0] : 'ui';
-const flags = parseFlags(args.slice(args[0] && !args[0].startsWith('--') ? 1 : 0));
-
-const config = loadOrCreateConfig({
-  dataDir: flags['data-dir'],
-  port: flags.port ? Number(flags.port) : undefined,
-  workspaceRoot: flags.workspace,
-  projectId: flags.project,
-});
+let flags, config;
 
 main().catch((err) => {
   console.error(`[codot] ${err?.message || String(err)}`);
@@ -36,6 +30,13 @@ main().catch((err) => {
 });
 
 async function main() {
+  flags = parseFlags(args.slice(args[0] && !args[0].startsWith('--') ? 1 : 0));
+  config = loadOrCreateConfig({
+    dataDir: flags['data-dir'],
+    port: flags.port ? Number(flags.port) : undefined,
+    workspaceRoot: flags.workspace,
+    projectId: command === 'assign' ? undefined : flags.project,
+  });
   switch (command) {
     case 'ui':
     case 'start':
@@ -46,6 +47,21 @@ async function main() {
       return startServer({ openBrowser: false });
     case 'mcp':
       return runMcpStdio(config);
+    case 'deepseek':
+      return cliDeepSeek();
+    case 'preview': {
+      if (typeof flags.file!=='string') throw Error('Supply --file batch.json');
+      const batch=JSON.parse(fs.readFileSync(flags.file,'utf8').replace(/^\uFEFF/,''));
+      return console.log(JSON.stringify(await apiCall('POST','/api/preview_batch',
+        {tasks:Array.isArray(batch)?batch:batch.tasks}),null,2));
+    }
+    case 'pending-stops':
+      return console.log(JSON.stringify(await apiCall('POST','/api/pending_stops',{project_id:flags.project}),null,2));
+    case 'confirm-stopped':
+      return console.log(JSON.stringify(await apiCall('POST','/api/confirm_stopped',{
+        task_id:flags.task,revision:Number(flags.revision),seat:flags.seat,from:flags.from,message_id:flags['message-id'],
+        project_id:flags.project,stopped:flags.stopped===true||flags.stopped==='true',
+      }),null,2));
     case 'brief':
     case 'resume':
       return console.log(JSON.stringify(await apiCall('POST','/api/brief',{project_id:flags.project,
@@ -234,6 +250,21 @@ async function apiCall(method, pathname, body) {
   return data;
 }
 
+async function cliDeepSeek() {
+  const action=args[1];
+  const options={provider:flags.provider};
+  if (flags['request-id']!==undefined) options.request_id=flags['request-id'];
+  if (action==='ask') {
+    if (flags.stdin===true && flags.text!==undefined) throw Error('Choose --stdin or --text');
+    options.text=flags.stdin===true?fs.readFileSync(0,'utf8'):flags.text;
+    if (flags.model!==undefined) options.model=flags.model;
+    if (flags.timeout!==undefined) options.timeout_seconds=Number(flags.timeout);
+    options.allow_remote=flags['allow-remote']===true || flags['allow-remote']==='true';
+  }
+  const reply=await deepseek(action,options,config,()=>apiCall('GET','/api/health'));
+  console.log(JSON.stringify(reply,null,2));
+}
+
 async function standby(seat, after) {
   if (!seat) throw new Error('Use standby --agent <seat> [--after <seq>]');
   let cursor = Number(after)||0, backoff=1000;
@@ -279,11 +310,22 @@ async function toggleMode(val) {
 async function cliAssign() {
   const res = await apiCall('POST', '/api/tasks', {
     task_id: flags.task,
+    project_id: flags.project,
+    message_id: flags['message-id'],
+    revision: flags.revision !== undefined ? Number(flags.revision) : undefined,
     title: flags.title,
     objective: flags.objective,
-    assignee: flags.to || 'auto',
+    assignees: flags.to?.split(',') || ['auto'],
     priority:flags.priority,difficulty:flags.difficulty,required_tags:flags.tags?.split(','),
     depends_on:flags.depends?.split(','),supports:flags.supports,
+    dependency_mode: flags['dependency-mode'],
+    require_evidence: flags['require-evidence'],
+    require_online: flags['require-online'],
+    require_review_online: flags['require-review-online'],
+    model:flags.model,allow_remote:flags['allow-remote'],
+    resource_locks: flags['resource-locks']?.split(','),
+    track_inputs: flags['track-inputs']?.split(','),
+    track_outputs: flags['track-outputs']?.split(','),
     reviewer_id: flags.reviewer || 'reviewer-1',
     allowed_paths: flags.paths ? String(flags.paths).split(',') : [],
     deliverables: flags.deliverables ? String(flags.deliverables).split(',') : [],
@@ -296,11 +338,14 @@ async function cliAssign() {
 async function cliReport() {
   const res = await apiCall('POST', '/api/messages', {
     task_id: flags.task,
-    revision: Number(flags.rev || 1),
+    message_id: flags['message-id'],
+    revision: Number(flags.revision ?? 1),
+    project_id: flags.project,
     type: String(flags.type || 'RESULT').toUpperCase(),
     from: flags.from || 'worker-2',
-    to: String(flags.to || 'reviewer-1,relay').split(','),
+    to: String(flags.to || 'commander,relay').split(','),
     payload: {
+      model: flags.model,
       status: flags.status || 'DONE',
       evidence: flags.evidence || '',
       risks: flags.risks || '',
@@ -313,6 +358,8 @@ async function cliReport() {
 
 async function cliReview() {
   const res = await apiCall('POST', `/api/tasks/${encodeURIComponent(flags.task)}/review`, {
+    message_id: flags['message-id'],
+    project_id: flags.project,
     from: flags.from || 'commander',
     verdict: String(flags.verdict || '').toUpperCase(),
     revision: flags.revision?Number(flags.revision):undefined,
@@ -384,16 +431,21 @@ async function cliUsage() {
     return;
   }
   const fmt = (n) => Number(n || 0).toLocaleString();
-  console.log(`Today tokens:     ${fmt(res.today?.total_tokens)} (in=${fmt(res.today?.input_tokens)}, cached=${fmt(res.today?.cached_input_tokens)}, out=${fmt(res.today?.output_tokens)}, reasoning=${fmt(res.today?.reasoning_output_tokens)})`);
-  console.log(`Last 7d tokens:   ${fmt(res.last_7d?.total_tokens)}`);
+  console.log('Source: local Codex session logs (all sessions)');
+  console.log(res.today?.calls ? `Today tokens:     ${fmt(res.today.total_tokens)} (in=${fmt(res.today.input_tokens)}, cached=${fmt(res.today.cached_input_tokens)}, out=${fmt(res.today.output_tokens)}, reasoning=${fmt(res.today.reasoning_output_tokens)})`
+    : 'Today tokens:     not sampled');
+  console.log(`Last 7d tokens:   ${res.last_7d?.calls ? fmt(res.last_7d.total_tokens) : 'not sampled'}`);
   if (res.codot_on_delta_tokens !== null && res.codot_on_delta_tokens !== undefined) {
-    console.log(`CoDot ON delta:   +${fmt(res.codot_on_delta_tokens)} tokens`);
+    console.log(`All sessions since CoDot ON: +${fmt(res.codot_on_delta_tokens)} tokens`);
   }
-  if (res.rate_limits?.primary) {
-    console.log(`5h quota used:    ${res.rate_limits.primary.used_percent}%`);
-  }
-  if (res.rate_limits?.secondary) {
-    console.log(`7d quota used:    ${res.rate_limits.secondary.used_percent}%`);
+  if (res.rate_limits_updated_at) console.log('Quota sample: '+res.rate_limits_updated_at);
+  for (const key of ['primary','secondary']) {
+    const window=res.rate_limits?.[key];
+    if(!window) continue;
+    const m=window.window_minutes;
+    const duration=!m?'unknown window':m%1440===0?m/1440+'d':m%60===0?m/60+'h':m+'m';
+    const reading=window.expired?'expired':Number.isFinite(window.used_percent)?window.used_percent+'%':'not sampled';
+    console.log(`${key} (${duration}) quota used: ${reading}`);
   }
 }
 
@@ -458,23 +510,50 @@ async function runDoctor() {
 }
 
 function parseFlags(argv) {
-  const out = {};
+  const out = Object.create(null);
+  // Never silently discard a project constraint or a revision guard.
+  // In particular, NaN becomes null when serialized to JSON.
+  const common=['data-dir','port','task','project','message-id','revision'];
+  const switches=['require-online','require-review-online','require-evidence'];
+  const schema={
+    assign:[...common,'title','objective','to','priority','difficulty','tags','depends','supports',
+      'reviewer','paths','deliverables','acceptance','dependency-mode','resource-locks','track-inputs',
+      'track-outputs','model','allow-remote',...switches],
+    review:[...common,'from','verdict','request-seq','review-seq','evidence','notes'],
+    report:[...common,'from','type','to','status','model','evidence','risks','artifacts'],
+    'confirm-stopped':[...common,'seat','from','stopped'],
+    'pending-stops':['data-dir','port','project'],
+    preview:['data-dir','port','file'],
+    deepseek:['data-dir','port','provider','model','request-id','text','timeout','allow-remote','stdin'],
+  };
+  const strict=Object.hasOwn(schema,command);
+  const supported=new Set(strict?schema[command]:[]);
+  switches.push('allow-remote','stopped','stdin');
   for (let i = 0; i < argv.length; i++) {
     const token = argv[i];
+    if (command==='deepseek' && i===0 && ['status','ask'].includes(token)) continue;
+    if (strict && !token.startsWith('--')) throw Error(`Unexpected ${command} argument: ${token}`);
     if (!token.startsWith('--')) continue;
     const eq = token.indexOf('=');
-    if (eq !== -1) {
-      out[token.slice(2, eq)] = token.slice(eq + 1);
-    } else {
-      const key = token.slice(2);
-      const next = argv[i + 1];
-      if (next !== undefined && !next.startsWith('--')) {
-        out[key] = next;
-        i++;
-      } else {
-        out[key] = true;
+    let key = token.slice(2, eq === -1 ? undefined : eq);
+    if(strict && key==='rev')key='revision';
+    const next = argv[i + 1];
+    let value = eq !== -1 ? token.slice(eq + 1)
+      : next !== undefined && !next.startsWith('--') ? argv[++i] : true;
+    if (strict) {
+      if (!supported.has(key)) throw Error(`Unknown ${command} option --${key}`);
+      if (key in out) throw Error(`Repeated ${command} option --${key}`);
+      if (switches.includes(key)) {
+        if (![true,'true','false'].includes(value)) throw Error(`Use --${key}=true or false`);
+        value = value !== 'false';
+      } else if (value === true || !value.trim()) {
+        throw Error(`Missing value for --${key}`);
       }
+      if (['revision','request-seq','review-seq'].includes(key) &&
+          (!/^\d+$/.test(value)||!Number.isSafeInteger(Number(value))||Number(value)<1))
+        throw Error('Use a positive integer --'+key);
     }
+    out[key] = value;
   }
   return out;
 }
@@ -487,6 +566,12 @@ Usage:
   codot tray [--no-open]     Launch system tray app (Linux/Windows) & manage daemon
   codot serve                Start headless relay daemon (127.0.0.1:${config.port})
   codot mcp                  Run stdio MCP server (connects to local daemon)
+  codot deepseek status --provider r1|dsh [--request-id ID]
+  codot deepseek ask --provider r1 --model deepseek-r1:1.5b --stdin
+  codot deepseek ask --provider dsh --request-id ID --text "..." --allow-remote [--timeout 0]
+  codot preview --file batch.json       Dry run without creating tasks
+  codot pending-stops [--project ID]    List unreleased writers
+  codot confirm-stopped --task ID --rev N --seat SEAT --from SEAT|commander --stopped
   codot brief [--project ID] [--after SEQ]  Decision queue or changes
   codot resume [--project ID]  Load checkpoint and current work
   codot standby --agent ID   Stream actionable NDJSON continuously; --after SEQ resumes
@@ -494,9 +579,14 @@ Usage:
   codot profile --agent ID --tags tag1,tag2 --max 5
   codot status               Print current CoDot state and tasks
   codot toggle on|off        Turn CoDot mode ON or OFF
-  codot assign --objective ... --to worker-2 [--paths src/a.js]
-  codot report --task TASK-001 --type RESULT --from worker-2 --evidence "..."
-  codot review --task TASK-001 --verdict PASS|REWORK [--from commander]
+  codot assign --objective ... [--project ID] [--to worker-2] [--paths src/a.js]
+      [--task ID] [--revision N] [--message-id KEY] [--depends ID,ID] [--dependency-mode revision|order_only]
+      [--track-inputs FILES] [--track-outputs FILES] [--resource-locks NAMES] [--require-evidence]
+      [--require-online] [--require-review-online]  Use =false to override a project default
+      [--model EXACT_ID] [--allow-remote]  Authorize a remote executor only with explicit permission
+  codot report --task TASK-001 --rev 1 --type RESULT --from worker-2 --evidence "..." [--to commander,relay]
+      [--model EXACT_ID]  Required for ACK and RESULT on dedicated model assignments
+  codot review --task TASK-001 --revision 1 --verdict PASS|REWORK|ESCALATE [--from commander] [--review-seq N]
   codot next [--after-seq N] [--wait] [--task TASK-001] [--types RESULT,REVIEW]
   codot heartbeat --agent worker-2 --scope other|codot|idle|blocked --activity "..." [--project name]
   codot charter [status|inject|sync-agents]

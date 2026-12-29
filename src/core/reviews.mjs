@@ -1,4 +1,6 @@
 // Local projections of existing evidence. Only service.submitReview changes a verdict.
+import { dependencyImpact } from './dashboard.mjs';
+
 const compare=(a,b)=>a.created_at.localeCompare(b.created_at)||(a.task_id<b.task_id?-1:1);
 const firstStage=t=>t.status==='PENDING_REVIEW';
 const activeBuild=t=>['RUNNING','ASSIGNED'].includes(t?.status);
@@ -11,6 +13,8 @@ export class ReviewDesk {
     const db=store.db;
     this.head=db.prepare(`SELECT seq,timestamp,sender,recipients_json FROM messages
       WHERE task_id=? AND revision=? AND type=? ORDER BY seq DESC LIMIT 1`);
+    this.independent=db.prepare(`SELECT seq,timestamp,sender FROM messages WHERE task_id=? AND revision=?
+      AND type='REVIEW' AND sender!='commander' ORDER BY seq DESC LIMIT 1`);
     this.claim=db.prepare('SELECT expires,released FROM review_claims WHERE task_id=? AND revision=? AND seat=?');
     this.body=db.prepare('SELECT payload_json FROM messages WHERE seq=?');
     this.pending=db.prepare(`SELECT task_id,revision,status,project_id,reviewer_id,updated_at FROM tasks
@@ -44,40 +48,94 @@ export class ReviewDesk {
       claimed:first&&this.claimed(t,now),ready_for_review:first&&this.current(t)};
   }
 
-  // Use the original RESULT: first review can replace the task's current risk field.
-  packet(t) {
+  assignment(t) {
+    const issued=this.service.ledger.assigned(t.task_id,t.revision);
+    if(issued)return issued;
+    const queued=this.store.db.prepare('SELECT request FROM pool_jobs WHERE task_id=? AND revision=?')
+      .get(t.task_id,t.revision);
+    return queued && JSON.parse(queued.request).payload;
+  }
+
+  // Both the inbox and the full detail view read the same revision. A final
+  // decision or a string of reminders must not displace the independent review.
+  packet(t,{full=false,assignment=this.assignment(t)}={}) {
     let truncated=false;
     const text=(value,n=480)=>{
       const s=String(value||'');
-      if(s.length<=n)return s;
+      if(full||s.length<=n)return s;
       truncated=true;
       return s.slice(0,n)+'…';
     };
     const list=values=>{
       if(!Array.isArray(values))return [];
+      if(full)return values;
       if(values.length>6)truncated=true;
       return values.slice(0,6).map(x=>text(x,180));
     };
-    const source=this.last(t,'RESULT'),result=this.content(source);
+    const source=this.last(t,'RESULT');
+    const result=this.store.resultPayload(t)||{};
+    const contributions=result.contributions||[];
+    const latest=contributions.at(-1);
+    const row=this.last(t,'REVIEW');
+    const first=row?.sender==='commander'?this.independent.get(t.task_id,t.revision):row;
+    const review=this.content(first);
+    const final=row?.sender==='commander'?this.content(row):undefined;
+    const manifest=this.service.ledger.get(t.task_id,t.revision)?.manifest;
+    const hasEvidence=[result.evidence,review.evidence,final?.evidence]
+      .some(v=>typeof v==='string'&&v.trim())||!!manifest?.outputs?.length;
     const packet={task_id:t.task_id,project_id:t.project_id,revision:t.revision,status:t.status,
       title:text(t.title,120),objective:text(t.objective),acceptance:list(t.acceptance),
-      author:t.author_id,reviewer:t.reviewer_id,result_seq:source?.seq,
-      artifacts:list(result.artifacts||t.artifacts),evidence:text(result.evidence||t.evidence,800),
-      risks:text(result.risks||(!t.last_review_by?t.risks:''))};
+      author:t.author_id,reviewer:t.reviewer_id,result_seq:latest?.seq,
+      require_evidence:assignment?.require_evidence===true,missing_evidence:!hasEvidence,
+      artifacts:list(result.artifacts||t.artifacts),evidence:text(source?result.evidence:t.evidence,800),
+      risks:text(result.risks??(!t.last_review_by?t.risks:''))};
+    if(manifest?.parents?.length){
+      packet.parents=full?manifest.parents:manifest.parents.slice(0,6);
+      if(packet.parents.length<manifest.parents.length)truncated=true;
+    }
     if(firstStage(t)){
       const req=this.last(t,'REVIEW_REQUEST');
       packet.request_seq=req?.seq;
       packet.claimed=this.claimed(t);
       packet.waiting_since=Date.parse(source?.timestamp);
-    }else{
-      const row=this.last(t,'REVIEW'),review=this.content(row);
-      packet.review_seq=row?.seq;
-      packet.first_review={from:row?.sender,verdict:review.verdict,issues:list(review.issues),
+    }else if(row){
+      packet.review_seq=row.seq;
+      if(first)packet.first_review={from:first.sender,verdict:review.verdict,issues:list(review.issues),
         evidence:text(review.evidence),notes:review.notes!==review.evidence?text(review.notes):undefined};
-      packet.waiting_since=Date.parse(row?.timestamp);
+      packet.waiting_since=Date.parse(row.timestamp);
+    }
+    if(full){
+      packet.results=contributions.map(({seat,at,seq,task_url,executor,model,model_usage,evidence,artifacts,risks})=>
+        ({from:seat,at,seq,task_url,executor,model,model_usage,evidence,artifacts,risks}));
+      packet.model_usage=latest?.model_usage;
+      packet.task_url=latest?.task_url;
+      packet.result_at=latest?.at;
+      packet.result_sender=latest?.seat;
+      packet.first_review_seq=first?.seq;
+      if(final)packet.commander_review=final;
     }
     if(truncated)packet.truncated=true;
     return packet;
+  }
+
+  // Share the exact same evidence sequence, cutoff and tie breakers with the
+  // dashboard. No raw proof needs to be read until the commander opens a batch.
+  orderFinals(finals, impact, now=Date.now()) {
+    const rows=finals.map(t=>{
+      const review=this.last(t,'REVIEW');
+      const at=Date.parse(review?.timestamp||t.updated_at)||0;
+      const n=impact.waiting.get(t.task_id)?.length||0;
+      const cutoff=at+120000;
+      const overdue=at>0 && now>=cutoff;
+      return {id:t.task_id,review_seq:review?.seq,waiting_since:at||null,
+        waiting_dependents:n,decision_ready:impact.ready.get(t.task_id)?.length||0,
+        priority_reason:overdue?'已等至少 2 分钟':n?'有后继等待':'按等待时间',
+        overdue,priority_at:!overdue&&at?cutoff:undefined};
+    });
+    rows.sort((a,b)=>Number(b.overdue)-Number(a.overdue)||
+      (a.overdue?0:b.waiting_dependents-a.waiting_dependents)||
+      (a.waiting_since??Infinity)-(b.waiting_since??Infinity)||a.id.localeCompare(b.id));
+    return rows.map((row,index)=>({...row,review_rank:index+1}));
   }
 
   // Reading the desk is independent of the event cursor. An older pending decision
@@ -92,18 +150,10 @@ export class ReviewDesk {
       result.pending_first=rows.filter(firstStage).length;
       result.total=finals.length;
       if(!finals.length)return result;
-      const unlocks=new Map();
-      for(const row of this.store.db.prepare(`SELECT j.value id,count(*) n FROM tasks t
-        JOIN pool_jobs p ON p.task_id=t.task_id AND p.revision=t.revision,
-        json_each(p.request,'$.payload.depends_on') j WHERE t.status='QUEUED' GROUP BY j.value`).all())
-        unlocks.set(row.id,row.n);
-      const ordered=finals.map(t=>({id:t.task_id,n:unlocks.get(t.task_id)||0,
-        at:Date.parse(this.last(t,'REVIEW')?.timestamp||t.updated_at)||0}));
-      const overdue=Date.now()-120000;
-      ordered.sort((a,b)=>Number(b.at<overdue)-Number(a.at<overdue)||
-        (a.at<overdue?0:b.n-a.n)||a.at-b.at||a.id.localeCompare(b.id));
-      result.items=ordered.slice(0,limit).map(({id,n})=>({
-        ...this.packet(this.store.getTask(id)),waiting_dependents:n}));
+      const ordered=this.orderFinals(finals,dependencyImpact(this.store,project_id));
+      result.items=ordered.slice(0,limit).map(({id,...rank})=>({
+        ...this.packet(this.store.getTask(id)),...rank}));
+      result.remaining=result.total-result.items.length;
     }else{
       const own=rows.filter(t=>firstStage(t)&&t.reviewer_id===seat);
       result.total=own.length;
@@ -129,7 +179,8 @@ export class ReviewDesk {
     if(expected?.length!==group.tasks.length||group.tasks.some(t=>!firstStage(t)))return;
     const excludeIds=[build,...group.tasks].flatMap(t=>this.store.participants(t));
     const loads=this.store.getReviewerLoadMap();
-    const reader=this.store.selectReviewerPool({maxReviewers:6,excludeIds})
+    const onlineOnly=[build,...group.tasks].some(t=>this.store.requiresOnlineReview(t));
+    const reader=this.store.selectReviewerPool({maxReviewers:6,excludeIds,onlineOnly})
       .find(a=>(!seat||seat===a.id)&&!loads.has(a.id)&&a.activity_scope==='IDLE');
     if(reader)return {id:reader.id,tasks:group.tasks};
   }

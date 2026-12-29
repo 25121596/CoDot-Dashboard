@@ -1,0 +1,41 @@
+name: Regression tests
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: regression-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  tests:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        node: ['22.13.0', '24.x']
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+      - name: Check the MCP reference, relay, dashboard and optional worker
+        run: npm run test:ci
+      - name: Verify the Windows installer and tray offline
+        if: runner.os == 'Windows' && matrix.node == '24.x'
+        shell: pwsh
+        run: |
+          ./scripts/build-installer.ps1
+          powershell.exe -NoProfile -ExecutionPolicy Bypass -File tests/windows-first-run.ps1
+          if ($LASTEXITCODE -ne 0) { throw "Installer validation failed" }
+          powershell.exe -NoProfile -ExecutionPolicy Bypass -File tests/tray-review.ps1
+          if ($LASTEXITCODE -ne 0) { throw "Tray validation failed" }

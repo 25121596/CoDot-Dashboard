@@ -1,7 +1,8 @@
 import { estimate,plan,sampleKey } from './flow.mjs';
 import crypto from 'node:crypto';
 import path from 'node:path';
-import { normalizeScopePath, pathsOverlap } from './store.mjs';
+import { sameWorkspace, scopesOverlap, workspaceIdentity, writeScope } from './writes.mjs';
+import { CodotError } from './errors.mjs';
 
 const tags = [
   ['qa', 'research', 'analysis', 'docs'],
@@ -48,7 +49,7 @@ const list = (v) => {
   const raw = Array.isArray(v) ? v : String(v).split(/\r?\n|,/);
   return [...new Set(raw.map((x) => String(x).trim()).filter(Boolean))];
 };
-const scope = (t) => (t.allowed_paths || []).map((p) => normalizeScopePath(path.resolve(t.workspace_root, p.split('*')[0] || '.')));
+const noReviewer = '没有可独立首验的席位。请按交付物拆单，用 integrates 单独汇总，或调整执行席位。';
 
 export function classifyBlockKind(task) {
   if (!task || task.status !== 'BLOCKED') return null;
@@ -75,11 +76,12 @@ export class Pool {
   constructor(store) {
     this.store = store;
     this.db = store.db;
-    this.db.exec(`CREATE TABLE IF NOT EXISTS pool_jobs (
-      task_id TEXT PRIMARY KEY, revision INTEGER, request TEXT, queued_at INTEGER, reason TEXT
-    );
-    CREATE INDEX IF NOT EXISTS idx_pool_groups ON pool_jobs(task_id)
-      WHERE json_type(request,'$.payload.integrates')='array';`);
+    this.db.exec(`CREATE INDEX IF NOT EXISTS idx_pool_groups ON pool_jobs(task_id)
+      WHERE json_type(request,'$.payload.integrates')='array';
+    INSERT OR IGNORE INTO assignment_requests(message_id,task_id,revision)
+      SELECT json_extract(p.request,'$.message_id'),p.task_id,p.revision
+      FROM tasks t JOIN pool_jobs p ON p.task_id=t.task_id AND p.revision=t.revision
+      WHERE t.status='QUEUED' AND json_extract(p.request,'$.message_id') IS NOT NULL;`);
   }
 
   atomic(fn) {
@@ -96,6 +98,7 @@ export class Pool {
 
   seats(tasks) {
     const busy = new Set(tasks.filter((t) => active.has(t.status)).flatMap((t) => t.assignees));
+    for (const id of this.store.stops.seats()) busy.add(id);
     const reviewing = new Set(tasks.filter((t) => t.status === 'PENDING_REVIEW').map((t) => t.reviewer_id));
     const counts = this.db.prepare(`SELECT j.value id, count(*) n, max(m.seq) last FROM messages m,
       json_each(m.recipients_json) j WHERE m.type='ASSIGN' GROUP BY j.value`).all();
@@ -159,10 +162,18 @@ export class Pool {
     },true);
   }
 
-  queue(m,rework=false) {
+  queue(m,rework=false,fingerprint=null) {
     const p = m.payload;
     const id = m.task_id;
     const old = this.store.getTask(id);
+    if (old && this.store.stops.has(id))
+      throw new CodotError('STOP_PENDING','等待原执行席确认停写后才能更换修订。',409);
+    const binding = workspaceIdentity(m.workspace_root);
+    if (!binding) throw new CodotError('INVALID_WORKSPACE','当前项目目录不可用，请核实后再派工。');
+    if (!sameWorkspace(m.workspace_binding || (old && this.store.jobRecord(old).workspace_binding),binding))
+      throw new CodotError('WORKSPACE_CHANGED','项目目录已变化，请核实目录后新建任务。',409);
+    m.workspace_binding = binding;
+    delete m.dispatched_scope; // Rework receives its own physical write scope.
     this.ledger?.validate(p);
     if(p.model!=null && (typeof p.model!=='string'||!p.model.trim()||p.model.length>100 || (p.model!=='native'&&m.to.length>1)))
       throw Error('Choose one explicit model per seat');
@@ -184,8 +195,15 @@ export class Pool {
         this.db.prepare('UPDATE pool_jobs SET request=? WHERE task_id=?').run(JSON.stringify(req),group.build.task_id);
       }
     }
-    if (this.db.prepare('SELECT 1 FROM messages WHERE message_id=?').get(m.message_id)) throw new Error('Duplicate message ID');
-    if (old && (m.project_id !== old.project_id || path.resolve(old.workspace_root) !== path.resolve(m.workspace_root))) {
+    if (this.db.prepare('SELECT 1 FROM messages WHERE message_id=?').get(m.message_id))
+      throw new CodotError('MESSAGE_ID_CONFLICT','Duplicate message ID',409);
+    const reserved=this.db.prepare('INSERT OR IGNORE INTO assignment_requests VALUES(?,?,?,?)')
+      .run(m.message_id,id,m.revision,fingerprint);
+    if (!reserved.changes) throw new CodotError('MESSAGE_ID_CONFLICT','Message ID reserved for an assignment. Use a different message_id.',409);
+    const registered=this.store.projectRoot(m.project_id);
+    if (registered && path.relative(registered,m.workspace_root))
+      throw new Error('Project workspace changed. Use a new task ID in the registered directory.');
+    if (old && (m.project_id !== old.project_id || path.relative(old.workspace_root,m.workspace_root))) {
       throw new Error('Task ID belongs to another workspace');
     }
     if (old && m.revision <= old.revision) throw new Error('Revision must increase');
@@ -197,12 +215,20 @@ export class Pool {
     if (m.to.includes('auto')) m.to = [];
     const seatIds = this.store.listAgents().filter(a=>['worker','reviewer'].includes(a.role)).map(a=>a.id);
     if (m.to.some((sid) => !seatIds.includes(sid))) throw new Error('Unknown execution seat');
+    const previous = old ? this.store.participants(old) : [];
+    if (Math.max(1,m.to.length) >= seatIds.length || !seatIds.some(id=>!previous.includes(id) &&
+      (!m.to.includes(id) || p.pin_timeout_min > 0))) {
+      throw new CodotError('NO_INDEPENDENT_REVIEWER',noReviewer,409);
+    }
+    if (m.to.length > 1) p.delivery_mode='all_assignees';
     if (p.preferred_seat && !seatIds.includes(String(p.preferred_seat).trim())) {
       throw new Error('Unknown preferred seat');
     }
 
     if (p.integrates?.length) {
       const siblings=[];
+      const cache = new Map();
+      const buildScope = writeScope({allowed_paths:p.allowed_paths,track_outputs:p.track_outputs,workspace_root:m.workspace_root}, cache);
       const groups = this.store.reviewGroups();
       p.integrates = p.integrates.map(input => {
         const t = this.store.getTask(input.task_id);
@@ -210,13 +236,14 @@ export class Pool {
             !['QUEUED','ASSIGNED','RUNNING','PENDING_REVIEW','PENDING_FINAL','DONE'].includes(t.status) ||
             (groups.has(t.task_id) && groups.get(t.task_id).build.task_id!==id))
           throw new Error('Integration requires distinct current inputs in this project');
-        if (scope(t).some(x=>scope({...p,workspace_root:m.workspace_root}).some(y=>pathsOverlap(x,y))))
+        const declaration = this.store.writeDeclaration(t);
+        const inputScope = writeScope(declaration,cache);
+        if (scopesOverlap(inputScope,buildScope))
           throw new Error('Use a separate integration output directory');
-        if (siblings.some(other=>scope(other).some(x=>scope(t).some(y=>pathsOverlap(x,y)))))
+        if (siblings.some(other=>scopesOverlap(other,inputScope)))
           throw new Error('Integration inputs need disjoint outputs');
-        siblings.push(t);
-        const job = this.db.prepare('SELECT request FROM pool_jobs WHERE task_id=?').get(t.task_id);
-        if (job && JSON.parse(job.request).payload.resource_locks.some(l=>list(p.resource_locks).map(x=>x.toLowerCase()).includes(l)))
+        siblings.push(inputScope);
+        if (declaration.resource_locks.some(l=>list(p.resource_locks).map(x=>x.toLowerCase()).includes(l)))
           throw new Error('Shared build lock belongs on the integration job');
         return {task_id:t.task_id,revision:t.revision};
       });
@@ -297,6 +324,52 @@ export class Pool {
     };
   }
 
+  preview(taskIds) {
+    const enabled = this.store.isCodotEnabled();
+    const {seats,jobs} = this.snapshot();
+    const links = this.store.links();
+    const groups = this.store.reviewGroups();
+    const holds = this.store.pendingStops();
+    const ids = new Set(taskIds);
+    const {locks, conflicts} = this.store.computePathConflicts();
+    const jobsById = new Map(jobs.map(j=>[j.task_id,j]));
+    // A pinned, waiting build is part of its future review group. Looking
+    // only at seats already dispatched would make the build its own reviewer.
+    const projected = t => t.assignees.length ? t : {...t,assignees:jobsById.get(t.task_id)?.pinned || []};
+    const tasks = taskIds.map(task_id=>{
+      const task = this.store.getTask(task_id);
+      const {payload:p,workspace_binding} = this.store.jobRecord(task);
+      const {pinned,reason,resource_locks} = jobsById.get(task_id);
+      const {project_id,workspace_root,revision,status,assignees,allowed_paths,acceptance,deliverables} = task;
+      const group = groups.get(task_id);
+      const exclude = this.store.reviewExclusions(projected(task),group &&
+        {tasks:group.tasks.map(projected),build:projected(group.build)});
+      const candidates = seats.map(a=>a.id).filter(id => !exclude.includes(id) &&
+        links.get(id)?.model==='native' && !links.get(id).remote);
+      const online = candidates.filter(id=>links.get(id)?.connected);
+      const reviewers = p.require_review_online ? online : candidates;
+      const available = this.store.selectReviewerPool({maxReviewers:6,excludeIds:exclude,links})
+        .map(a=>a.id).filter(id=>reviewers.includes(id));
+      const conflictingResources = jobs.filter(j=>j.task_id!==task_id && j.status!=='BLOCKED' &&
+        j.resource_locks.some(l=>resource_locks.includes(l)))
+        .map(j=>j.task_id);
+      for (const hold of holds) {
+        if (hold.resource_locks.some(l=>resource_locks.includes(l))) conflictingResources.push(hold.task_id);
+      }
+      return {task_id,project_id,workspace_root,resolved_workspace_root:workspace_binding?.real,
+        revision,status,assignees,pinned,allowed_paths,
+        track_outputs:p.track_outputs || [],write_scope:locks.filter(l=>l.task_id===task_id).map(l=>l.normalized),
+        resource_locks,resource_conflicts:[...new Set(conflictingResources)],acceptance,deliverables,
+        require_evidence:!!p.require_evidence,delivery_mode:p.delivery_mode || 'single',
+        require_online:!!p.require_online,require_review_online:!!p.require_review_online,
+        review_candidates:reviewers,online_review_candidates:online,available_review_candidates:available,
+        review_hint:!candidates.length ? noReviewer : !online.length ? '当前没有在线独立首验席，请先连接或唤醒其他席位。' : undefined,
+        reason:enabled ? reason : 'CoDot 已暂停，未派工'};
+    });
+    return {enabled,tasks,conflicts:conflicts.filter(c=>ids.has(c.task_a)||ids.has(c.task_b)),
+      seats:seats.map(({id,free})=>({id,free,connected:!!links.get(id)?.connected,model:links.get(id)?.model}))};
+  }
+
   dispatch() {
     if (!this.store.isCodotEnabled()) return [];
     const rows = this.db.prepare(`SELECT p.* FROM pool_jobs p JOIN tasks t USING(task_id)
@@ -312,23 +385,21 @@ export class Pool {
       if(!byId.has(id))byId.set(id,this.store.getTask(id));
       return byId.get(id);
     };
-    const activeLocks = tasks.filter((t) => active.has(t.status) || ['PENDING_REVIEW', 'PENDING_FINAL'].includes(t.status));
-
-    // Preload resource locks from active pool_jobs so build/capture mutual exclusion stays decoupled from allowed_paths.
-    const resourceLockOwners = new Map(); // lockName -> taskId
-    const lockRows = this.db.prepare(`SELECT p.task_id, p.request FROM pool_jobs p
-      JOIN tasks t ON t.task_id = p.task_id AND t.revision = p.revision
-      WHERE t.status IN ('ASSIGNED','RUNNING','REWORK','PENDING_REVIEW','PENDING_FINAL')`).all();
-    for (const lr of lockRows) {
-      try {
-        const locks = list(JSON.parse(lr.request).payload?.resource_locks).map((x) => x.toLowerCase());
-        for (const l of locks) {
-          if (!resourceLockOwners.has(l)) resourceLockOwners.set(l, lr.task_id);
-        }
-      } catch {
-        // ignore malformed history rows
-      }
+    const cache = new Map();
+    const activeLocks = [];
+    const workspaces = new Map();
+    const resourceLockOwners = new Map();
+    const reserve = (task, scope, resources) => {
+      if (scope.length) activeLocks.push({task,scope});
+      for (const key of resources) resourceLockOwners.set(key,task);
+    };
+    for (const task of tasks) {
+      if (!active.has(task.status) && !['PENDING_REVIEW','PENDING_FINAL'].includes(task.status)) continue;
+      const declaration = this.store.writeDeclaration(task);
+      reserve(task,writeScope(declaration,cache),declaration.resource_locks);
     }
+    const holds = this.store.pendingStops();
+    for (const held of holds) reserve(held,writeScope(held,cache),held.resource_locks);
 
     const awaitingByProject = new Map();
     for (const t of tasks) {
@@ -340,6 +411,7 @@ export class Pool {
     const policy = this.store.speed();
     const primary = this.store.getWorkspace().project_id;
     const links=this.store.links?.()||new Map();
+    const nativeReviewers=seats.filter(a=>(links.get(a.id)?.model||'native')==='native' && !links.get(a.id)?.remote);
     const graph=plan(this.store,tasks);
     const limits = id => Object.hasOwn(policy.projects,id) ? policy.projects[id] : {min:0,max:6,priority:0};
     const used = new Map();
@@ -347,6 +419,10 @@ export class Pool {
     for (const t of tasks.filter(t=>active.has(t.status))) {
       count += t.assignees.length;
       used.set(t.project_id,(used.get(t.project_id)||0)+t.assignees.length);
+    }
+    for (const hold of holds) {
+      count++;
+      used.set(hold.project_id,(used.get(hold.project_id)||0)+1);
     }
     const learning=new Map();
     const writeReason=this.db.prepare('UPDATE pool_jobs SET reason=? WHERE task_id=? AND reason<>?');
@@ -394,12 +470,31 @@ export class Pool {
       }
       yield* rest;
     }
+    const roots=new Map();
     for(const {m,p,resLocks,row,score} of reservedFirst()){
       const task = byId.get(m.task_id);
       const setReason = text=>{if(row.reason!==text)writeReason.run(text,m.task_id,text)};
 
+      if(!roots.has(m.project_id))roots.set(m.project_id,this.store.projectRoot(m.project_id));
+      const root=roots.get(m.project_id);
+      if (!root || path.relative(root,m.workspace_root)) {
+        setReason('项目目录已改变，请核实目录并使用新的任务 ID'); continue;
+      }
       const seatCount = m.to.length || 1;
       const occupied = used.get(m.project_id)||0;
+      if (!workspaces.has(m.workspace_root)) workspaces.set(m.workspace_root,workspaceIdentity(m.workspace_root));
+      const binding = workspaces.get(m.workspace_root);
+      if (!sameWorkspace(m.workspace_binding,binding)) {
+        setReason('项目目录不可用或已被替换，请恢复原目录或核实后新建任务。');
+        continue;
+      }
+      const cancelled = (p.depends_on || []).map(dependency).find(t => t?.status === 'CANCELLED');
+      if (cancelled) {
+        setReason(`上游已取消 ${cancelled.project_id}/${cancelled.task_id} r${cancelled.revision}。` +
+          `请重建上游，或为 ${m.project_id}/${m.task_id} r${m.revision} 替换依赖或取消下游。`);
+        continue;
+      }
+      if (seatCount >= seats.length) {setReason(noReviewer); continue;}
       if (policy.mode==='eco' && m.project_id!==primary) { setReason('节能模式仅运行默认项目'); continue; }
       if (count+seatCount>policy.parallel || occupied+seatCount>limits(m.project_id).max) {
         setReason('等待并发名额'); continue;
@@ -424,15 +519,17 @@ export class Pool {
         continue;
       }
 
-      const pathCollision = activeLocks.find((t) => scope(t).some((x) => scope(task).some((y) => pathsOverlap(x, y))));
+      const scope = writeScope({...task,track_outputs:p.track_outputs},cache);
+      const pathCollision = activeLocks.find(t=>scopesOverlap(t.scope,scope))?.task;
       if (pathCollision) {
-        setReason('写入范围冲突 ' + pathCollision.task_id);
+        setReason('写入范围冲突 ' + pathCollision.task_id + (pathCollision.seat ? '，等待确认停写' : ''));
         continue;
       }
 
-      const busyLock = resLocks.find((l) => resourceLockOwners.has(l) && resourceLockOwners.get(l) !== m.task_id);
+      const busyLock = resLocks.find(l=>resourceLockOwners.has(l));
       if (busyLock) {
-        setReason(`等待资源锁 ${busyLock}（占用：${resourceLockOwners.get(busyLock)}）`);
+        const owner=resourceLockOwners.get(busyLock);
+        setReason(`等待资源锁 ${busyLock}（占用：${owner.task_id}）` + (owner.seat ? '，等待确认停写' : ''));
         continue;
       }
 
@@ -441,8 +538,9 @@ export class Pool {
         const l=links.get(a.id);
         if(precheckPins.get(m.task_id)?.has(a.id)||excluded.includes(a.id) || ['SLEEPING','LOST'].includes(l?.state))return false;
         if((p.model||'native')!==(l?.model||'native'))return false;
+        if(l?.remote && p.allow_remote!==true)return false;
         if(p.require_online||p.effort||p.model && p.model!=='native'){
-          if(!l?.connected||l.remote&&p.allow_remote!==true || (p.effort && p.effort!==l.effort))return false;
+          if(!l?.connected || (p.effort && p.effort!==l.effort))return false;
         }
         return true;
       };
@@ -473,11 +571,17 @@ export class Pool {
       }
       const required = pins.length || 1;
       const options = [];
+      const previous = m.revision>1 ? this.store.participants(task) : [];
+      let noIndependentSeat = false;
       const collect = (start, chosen) => {
         if (chosen.length === required) {
           const exact = pins.length && pins.every(a => chosen.includes(a));
           if (pins.length && !exact && !expired) return;
           if (!pins.length && pref && timeout && !expired && !chosen.includes(pref)) return;
+          if (!nativeReviewers.some(a=>!previous.includes(a.id) && !chosen.includes(a))) {
+            noIndependentSeat = true;
+            return;
+          }
           const modeLabel = exact ? '指定' : pins.length ? `原指定 ${m.to.join(',')} 超时${timeout}m改派`
             : pref ? (chosen.includes(pref) ? '偏好命中' : '偏好改派') : '自动';
           const cost = chosen.reduce((n,a) => n + free.indexOf(a) +
@@ -496,10 +600,11 @@ export class Pool {
           const combined = mask | option.mask;
           const cost = plan.cost + option.cost;
           if (cost >= (next.get(combined)?.cost ?? Infinity)) continue;
-          next.set(combined, { cost, jobs: [...plan.jobs, { m,p,resLocks,score,match,setReason,...option }] });
+          next.set(combined, { cost, jobs: [...plan.jobs, { m,p,resLocks,score,match,setReason,scope,...option }] });
         }
       }
       if (!next.size) {
+        if (noIndependentSeat && !options.length) {setReason(noReviewer);continue;}
         if(precheckPins.get(m.task_id)&&eligible.length&&eligible.every(a=>precheckPins.get(m.task_id).has(a.id))){
           setReason('预核席与可用作者冲突，请调整预核席位');continue;
         }
@@ -514,12 +619,11 @@ export class Pool {
       plans = next;
       count+=seatCount;
       used.set(m.project_id,occupied+seatCount);
-      resLocks.forEach(l => resourceLockOwners.set(l, m.task_id));
-      activeLocks.push(task);
+      reserve(task,scope,resLocks);
     }
     const out = [];
     const best = [...plans.values()].sort((a,b) => a.cost - b.cost)[0];
-    for (const { m,p,resLocks,score,match,setReason,chosen,modeLabel } of best.jobs) {
+    for (const { m,p,resLocks,score,match,setReason,chosen,modeLabel,scope } of best.jobs) {
       const learned=learning.get(sampleKey(p)).scores.get(chosen[0].id);
       const bestMatch = chosen.length === 1 ? match(chosen[0]) : 0;
       m.to = chosen.map((a) => a.id);
@@ -532,6 +636,11 @@ export class Pool {
         + ((p.required_tags || []).length ? ` · ${p.required_tags.join(', ')}` : '');
       setReason(detail);
 
+      // Persist the original physical locations together with ASSIGN.
+      // A process may still hold them after a directory link is retargeted.
+      if (scope.length) this.db.prepare(`UPDATE pool_jobs
+        SET request=json_set(request,'$.dispatched_scope',json(?))
+        WHERE task_id=? AND revision=?`).run(JSON.stringify(scope),m.task_id,m.revision);
       const r = this.store.insertMessage(m, 'pool');
       if (r.duplicate) throw new Error('Duplicate dispatch');
       out.push(r);

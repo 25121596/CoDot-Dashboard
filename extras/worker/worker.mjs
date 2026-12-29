@@ -26,9 +26,18 @@ export function readProfile(file) {
   return {...p,remote};
 }
 
-export async function generate(p,job,signal) {
-  if(p.remote && !job.allow_remote)throw Error('Remote processing was not authorized');
+export async function generate(p,job,signal,beforeSend) {
+  if(p.remote && job.allow_remote!==true)throw Error('Remote processing was not authorized');
   if(job.effort && job.effort!==p.effort)throw Error('Incompatible reasoning setting');
+  const r1=/^(?:[\w.-]+\/)?deepseek-r1(?:[-.:][\w.:-]+)?$/i.test(p.model);
+  // This directory also ships on its own. A local Ollama daemon can proxy
+  // hosted models, so verify the R1 tag before including the objective.
+  if(r1 && p.protocol==='ollama' && !p.remote) {
+    const tags=await fetch(new URL('/api/tags',p.endpoint),{redirect:'error',signal});
+    const models=tags.ok?(await tags.json()).models:[];
+    if(!Array.isArray(models)||!models.some(m=>m?.name===p.model&&!m.remote_host&&!m.remote_model))
+      throw Error('Exact local R1 tag unavailable');
+  }
   const headers={'Content-Type':'application/json'};
   if(p.api_key_env)headers.Authorization='Bearer '+process.env[p.api_key_env];
   const body={model:p.model,messages:[{role:'user',content:job.objective}],stream:false};
@@ -53,16 +62,29 @@ export async function generate(p,job,signal) {
   }
   if(p.protocol==='ollama')body.options={num_predict:p.max_tokens};
   else { body.max_tokens=p.max_tokens; if(p.effort)body.reasoning_effort=p.effort; }
+  if(beforeSend)await beforeSend();
+  signal?.throwIfAborted();
   const res=await fetch(p.endpoint,{method:'POST',redirect:'error',headers,body:JSON.stringify(body),signal});
   if(!res.ok)throw Error('Model HTTP '+res.status);
   const r=await res.json();
-  if(r.model && r.model!==p.model)throw Error('Unexpected response model');
-  const text=p.protocol==='ollama'?r.message?.content:r.choices?.[0]?.message?.content;
-  if(typeof text!=='string'||!text.trim()||Buffer.byteLength(text)>96000)throw Error('Invalid or oversized model output');
-  if(r.done_reason==='length'||r.choices?.[0]?.finish_reason==='length')throw Error('Generation reached token limit');
-  const input=r.usage?.prompt_tokens??r.prompt_eval_count??0,output=r.usage?.completion_tokens??r.eval_count??0;
-  const cost=(input*(p.input_usd_per_million||0)+output*(p.output_usd_per_million||0))/1e6;
-  return {evidence:text,model:p.model,model_usage:{total_tokens:r.usage?.total_tokens??input+output,cost_usd:cost}};
+  if((r1||r.model) && r.model!==p.model)throw Error('Unexpected response model');
+  const choice=r.choices?.[0];
+  if(r.done_reason==='length'||choice?.finish_reason==='length')throw Error('Generation reached token limit');
+  if(r.error||r.done===false||(r.done_reason&&r.done_reason!=='stop')||(choice?.finish_reason&&choice.finish_reason!=='stop'))
+    throw Error('Model generation failed');
+  let text=p.protocol==='ollama'?r.message?.content:choice?.message?.content;
+  if(r1 && typeof text==='string')text=text.replace(/^\s*<think>[\s\S]*?<\/think>\s*/i,'');
+  if(typeof text!=='string'||!text.trim()||Buffer.byteLength(text)>96000||(r1&&/<\/?think>/i.test(text)))
+    throw Error('Invalid or oversized model output');
+  const input=r.usage?.prompt_tokens??r.prompt_eval_count,output=r.usage?.completion_tokens??r.eval_count;
+  const count=n=>Number.isSafeInteger(n)&&n>=0;
+  const breakdown=count(input)&&count(output);
+  const usage={};
+  if(count(r.usage?.total_tokens))usage.total_tokens=r.usage.total_tokens;
+  else if(breakdown)usage.total_tokens=input+output;
+  if(breakdown&&p.input_usd_per_million!=null&&p.output_usd_per_million!=null)
+    usage.cost_usd=(input*p.input_usd_per_million+output*p.output_usd_per_million)/1e6;
+  return {evidence:text,model:p.model,...(Object.keys(usage).length?{model_usage:usage}:{})};
 }
 
 export async function runWorker(api,flags) {
@@ -91,10 +113,14 @@ export async function runWorker(api,flags) {
       const report=(type,payload)=>api('POST','/api/messages',{task_id:j.id,revision:j.revision,type,
         from:seat,to:['commander'],payload,source:'runner'});
       const ack=await report('ACK',{model:p.model});
-      if(ack.duplicate||ack.task?.status!=='RUNNING')continue;
+      if(ack.duplicate||ack.task?.status!=='RUNNING'){
+        if(flags.once)return;
+        continue;
+      }
       const controller=new AbortController();
-      let updating;
+      let updating,stop;
       const check=()=>updating??=pulse().then(a=>{
+        stop=a.pending_stops?.find(h=>h.seat===seat&&h.task_id===j.id&&h.revision===j.revision);
         if(!a.enabled||a.job?.id!==j.id||a.job?.revision!==j.revision||a.job.status!=='RUNNING')controller.abort();
       }).catch(()=>controller.abort()).finally(()=>{updating=null});
       const timer=setInterval(check,5000);
@@ -112,13 +138,20 @@ export async function runWorker(api,flags) {
             return x;
           });
         }
-        const payload=await generate(p,j,AbortSignal.any([controller.signal,AbortSignal.timeout(300000)]));
+        const payload=await generate(p,j,AbortSignal.any([controller.signal,AbortSignal.timeout(300000)]),check);
         await check();
         if(!controller.signal.aborted)await report('RESULT',payload);
       } catch(err) {
         await check();
         if(!controller.signal.aborted)await report('BLOCKED',{risks:String(err.message).slice(0,200),block_kind:'ERROR'});
-      } finally {clearInterval(timer)}
+      } finally {
+        clearInterval(timer);
+        if(updating)await updating;
+        // Only this invocation knows that its request has settled and that
+        // it can no longer publish a result. Never release another run.
+        if(stop)await api('POST','/api/confirm_stopped',{task_id:j.id,revision:j.revision,
+          project_id:stop.project_id,seat,from:seat,stopped:true});
+      }
       if(flags.once)return;
     }
   } finally {if(session)await pulse(true).catch(()=>{});}

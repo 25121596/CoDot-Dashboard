@@ -37,6 +37,62 @@ function fixture(t) {
   return {service,ledger:service.ledger,store,create,send,complete,file};
 }
 
+test('dedicated receipts must match the requested model and a cache hit keeps attribution',t=>{
+  const {service,store,create,send}=fixture(t);
+  const model='deepseek-r1:1.5b',seat='worker-2';
+  service.runtime.pulse({seat,model});
+  create('A',{...tracked,model});
+  for(const type of ['ACK','RESULT']){
+    assert.throws(()=>send('A',type),{code:'MODEL_MISMATCH'});
+    assert.throws(()=>send('A',type,{model:'different'}),{code:'MODEL_MISMATCH'});
+    send('A',type,{model});
+  }
+  service.submitReview('A',{from:store.getTask('A').reviewer_id,verdict:'PASS'});
+  service.submitReview('A',{verdict:'PASS'});
+  create('B',{...tracked,model});
+  send('B','ACK',{model});
+  const reused=service.runtime.reuse({task_id:'B',revision:1,seat});
+  assert.equal(reused.task.status,'PENDING_REVIEW');
+  assert.equal(reused.message.payload.executor,'cache');
+  assert.equal(reused.message.payload.model,model);
+  assert.equal(reused.message.payload.model_usage,undefined);
+});
+
+test('workspace replacement fences evidence, audit and cache writes even for identical inputs',t=>{
+  const {service,ledger,store,create,send,complete,file}=fixture(t);
+  const root=path.dirname(file('in.txt'));
+  create('A',tracked);complete('A');
+  create('B',tracked);send('B','ACK');
+  assert.equal(ledger.assigned('B',1).cache_candidate.id,'A');
+  fs.renameSync(root,root+'-old');
+  fs.mkdirSync(root);
+  fs.writeFileSync(file('in.txt'),'raw input');
+  assert.throws(()=>service.runtime.reuse({task_id:'B',revision:1,seat:'worker-2'}),{code:'WORKSPACE_CHANGED'});
+  assert.ok(!fs.existsSync(file('out.txt')));
+  fs.writeFileSync(file('out.txt'),'generated output');
+  assert.throws(()=>send('B'),{code:'WORKSPACE_CHANGED'});
+  assert.equal(store.getTask('B').status,'RUNNING');
+  assert.equal(ledger.audit().find(x=>x.id==='A').state,'stale');
+  service.cancelTask('B');
+  service.confirmStopped({task_id:'B',revision:1,from:'worker-2',seat:'worker-2',stopped:true});
+  create('C',tracked);
+  assert.ok(!ledger.assigned('C',1).cache_candidate);
+});
+
+test('a project directory swap after delivery stops both review gates',t=>{
+  const {service,store,create,send,file}=fixture(t);
+  const root=path.dirname(file('in.txt'));
+  const move=()=>{fs.renameSync(root,root+'-old');fs.mkdirSync(root)};
+  const restore=()=>{fs.rmdirSync(root);fs.renameSync(root+'-old',root)};
+  create('A',tracked);send('A');
+  const pass=()=>service.submitReview('A',{from:store.getTask('A').reviewer_id,verdict:'PASS'});
+  move();
+  assert.throws(pass,{code:'WORKSPACE_CHANGED'});
+  restore();pass();move();
+  assert.throws(()=>service.submitReview('A',{verdict:'PASS'}),{code:'WORKSPACE_CHANGED'});
+  assert.equal(store.getTask('A').status,'PENDING_FINAL');
+});
+
 test('cache keys distinguish untracked prerequisites and their revisions',t=>{
   const {ledger,create,complete}=fixture(t);
   create('P');complete('P');
@@ -74,7 +130,9 @@ test('approved cache must still belong to the active source revision at dispatch
   assert.equal(store.getTask('B').status,'RUNNING');
   assert.equal(fs.existsSync(file('out.txt')),false);
   service.cancelTask('B');
-  create('C',tracked,'worker-3');
+  assert.equal(create('C',tracked,'worker-3').status,'QUEUED');
+  service.confirmStopped({task_id:'B',revision:1,seat:'worker-3',from:'worker-3',stopped:true});
+  assert.equal(store.getTask('C').status,'ASSIGNED');
   assert.ok(!ledger.assigned('C',1).cache_candidate);
 });
 

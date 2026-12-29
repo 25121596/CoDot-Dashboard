@@ -1,4 +1,5 @@
 // Projections of the existing message log. Never synthesize receipts or approvals.
+import { attentionHints, dependencyImpact, seatActivity } from './dashboard.mjs';
 const cache = new WeakMap();
 const live = t => !['DONE','CANCELLED'].includes(t.status);
 export const median = v => {
@@ -18,6 +19,13 @@ function recent(samples,key){
   return out;
 }
 
+function reportedUsage(payload) {
+  const {total_tokens:tokens,cost_usd:cost}=payload.model_usage||{};
+  return {tokens:Number.isSafeInteger(tokens)&&tokens>=0?tokens:null,
+    cost:Number.isFinite(cost)&&cost>=0?cost:null,
+    reported_model:typeof payload.model==='string'?payload.model.trim().slice(0,100):undefined};
+}
+
 export function history(store) {
   const seq=store.getLatestSeq();
   const old=cache.get(store);
@@ -28,14 +36,21 @@ export function history(store) {
   const index=old?.index||new Map();
   const records=old?.records||[];
   const samples=old?.samples||new Map();
+  // Multi-seat results contribute to reported usage, not the single-seat
+  // timing samples or the scheduling heuristic.
+  const teams=old?.teams||new Map();
   for(const row of rows){
     const key=row.task_id+'#'+row.revision;
     const at=Date.parse(row.timestamp);
     if (!Number.isFinite(at)) continue;
     const p=JSON.parse(row.payload_json);
     if(row.type==='ASSIGN'){
-      const seats=JSON.parse(row.recipients_json);
-      if (row.source==='selftest'||seats.length!==1||seats[0]==='relay'||String(p.title||'').startsWith('Self-Test Loopback')) continue;
+      const seats=JSON.parse(row.recipients_json).filter(id=>id!=='relay'&&id!=='commander');
+      if (row.source==='selftest'||!seats.length||String(p.title||'').startsWith('Self-Test Loopback')) continue;
+      if (seats.length>1) {
+        teams.set(key,new Map(seats.map(seat=>[seat,{project:row.project_id,model:p.model||'native'}])));
+        continue;
+      }
       const record={id:row.task_id,r:row.revision,project:row.project_id,seat:seats[0],kind:kind(p),
         level:Number(p.difficulty||3),assigned:at,model:p.model||'native',effort:p.effort};
       records.push(record);
@@ -43,6 +58,13 @@ export function history(store) {
       const bucket=sampleKey(p);
       if(!samples.has(bucket))samples.set(bucket,[]);
       samples.get(bucket).push(record);
+      continue;
+    }
+    const team=teams.get(key);
+    if(team){
+      const member=team.get(row.sender);
+      if(row.type==='CANCEL')for(const seat of team.values())seat.cancelled=at;
+      if(row.type==='RESULT' && member&&!member.result&&!member.cancelled)Object.assign(member,{result:at},reportedUsage(p));
       continue;
     }
     const x=index.get(key);
@@ -58,11 +80,10 @@ export function history(store) {
     if(row.type==='BLOCKED')x.blocked=at;
     if(row.type==='RESULT'){
       x.result=at;x.evidence=!!(p.artifacts?.length || p.evidence);
-      x.tokens=Math.max(0,Number(p.model_usage?.total_tokens)||0);
-      x.cost=Math.max(0,Number(p.model_usage?.cost_usd)||0);
+      Object.assign(x,reportedUsage(p));
     }
   }
-  const info={seq,records,samples,index};
+  const info={seq,records,samples,index,teams};
   cache.set(store,info);
   return info;
 }
@@ -79,13 +100,17 @@ export function metrics(rows,withStages=false) {
     return mid;
   };
   const reviewed=rows.filter(x=>x.initial);
+  const tokens=rows.filter(x=>Number.isFinite(x.tokens));
+  const cost=rows.filter(x=>Number.isFinite(x.cost));
   return {assignments:rows.length,results:rows.filter(x=>x.result).length,blocked:rows.filter(x=>x.blocked).length,
     reviewed:reviewed.length,passed:reviewed.filter(x=>x.initial==='PASS').length,
     rework:rows.filter(x=>x.verdict==='REWORK').length, evidence:rows.filter(x=>x.evidence).length,
     ack_ms:times('ack','assigned','ack'),work_ms:times('work','ack','result'),
     notify_ms:times('notify','result','request'),review_ms:times('review','request','first'),decision_ms:times('decision','first','final'),
     ...(withStages?{stages}:{}),
-    tokens:rows.reduce((s,x)=>s+(x.tokens||0),0),cost_usd:rows.reduce((s,x)=>s+(x.cost||0),0)};
+    tokens_reported:tokens.length,cost_reported:cost.length,
+    tokens:tokens.length?tokens.reduce((sum,x)=>sum+x.tokens,0):null,
+    cost_usd:cost.length?cost.reduce((sum,x)=>sum+x.cost,0):null};
 }
 
 // Same kind, difficulty, model and effort only. A small, shrunk tie breaker, never an eligibility rule.
@@ -161,12 +186,16 @@ function chartData(nodes){
   return {critical,graph:Array.from(nodes.values(),({next,...node})=>node)};
 }
 
-function statsFor(timeline,seats){
+function statsFor(timeline,seats,teams,project){
   const models=new Map();
-  for(const row of timeline){
-    if(!models.has(row.model))models.set(row.model,[]);
-    models.get(row.model).push(row);
-  }
+  const collect=row=>{
+    const model=row.reported_model||row.model;
+    if(!models.has(model))models.set(model,[]);
+    models.get(model).push(row);
+  };
+  timeline.forEach(collect);
+  for(const members of teams.values())for(const row of members.values())
+    if(!project||row.project===project)collect(row);
   return {metrics:metrics(timeline,true),
     profiles:seats.map(a=>({id:a.id,...metrics(timeline.filter(x=>x.seat===a.id && !x.cancelled))})),
     models:Array.from(models,([model,rows])=>({model,...metrics(rows)}))};
@@ -175,40 +204,58 @@ function statsFor(timeline,seats){
 export function overview(service,project,full=false,view=null) {
   const store=service.store;
   if(view==='proof')return {evidence:service.ledger.list(project)};
-  const seats=service.presence();
+  const links=service.presence();
   const result={next_seq:store.getLatestSeq(),enabled:store.isCodotEnabled(),mode:store.speed().mode,
-    ready:seats.filter(a=>a.state==='READY').map(a=>a.id),lost:seats.filter(a=>a.state==='LOST').map(a=>a.id)};
+    ready:links.filter(a=>a.state==='READY').map(a=>a.id),lost:links.filter(a=>a.state==='LOST').map(a=>a.id)};
   if(view==='delta'){
     result.open=store.countOpenTasks(project);
     return result;
   }
-  let timeline;
+  const seats=seatActivity(service,links);
+  let timeline,teams;
   if(full&&(!view||view==='time'||view==='performance')){
-    const {records}=history(store);
+    const {records,teams:teamReports}=history(store);
+    teams=teamReports;
     timeline=project?records.filter(x=>x.project===project):records;
     if(view==='time')return {seats,timeline:timeline.slice(-150)};
-    if(view==='performance')return statsFor(timeline,seats);
+    if(view==='performance')return statsFor(timeline,seats,teams,project);
   }
   const tasks=store.listTaskSummaries(project,full&&(!view||view==='graph'));
   const nodes=plan(store,tasks);
-  if(view==='graph')return chartData(nodes);
+  const impact=dependencyImpact(store,project);
+  if(view==='graph'){
+    // A project filter can otherwise hide a cancelled parent in another project.
+    for(const [id,parents] of impact.cancelled)for(const parent of parents) {
+      const node=nodes.get(id);
+      if(node)node.reason='上游已取消，请在 Codex 中重建、替换依赖或取消本单';
+      if(!nodes.has(parent.task_id))nodes.set(parent.task_id,{id:parent.task_id,project:parent.project_id,
+        r:parent.revision,title:parent.project_id,status:'CANCELLED',reference:true,deps:[],children:[],weight:0});
+    }
+    return chartData(nodes);
+  }
+  const hints=attentionHints(service,tasks,seats,impact);
+  const finals=service.reviews.orderFinals(tasks.filter(t=>t.status==='PENDING_FINAL'),impact);
+  const rankById=new Map(finals.map(({id,...fields})=>[id,fields]));
   const queue=tasks.filter(live).map(t=>{
     const n=nodes.get(t.task_id);
-    const unlocks=n.children.filter(id=>nodes.get(id).status==='QUEUED');
+    const unlocks=impact.waiting.get(n.id)||[];
     const action=t.status==='PENDING_FINAL'?'DECIDE':t.status==='BLOCKED'?'UNBLOCK':
       t.status==='PENDING_REVIEW'?'REVIEW':t.status==='QUEUED'?'WAIT':t.status==='ASSIGNED'?'ACK':'WORK';
     return {id:n.id,r:t.revision,project:t.project_id,title:t.title.slice(0,80),action,status:t.status,
-      ...(['REVIEW','DECIDE'].includes(action)?service.reviews.flags(t):{}),
+      ...(action==='REVIEW'?service.reviews.flags(t):
+        action==='DECIDE'?{claimed:false,ready_for_review:false,...rankById.get(n.id)}:{}),
       owner:action==='REVIEW'?t.reviewer_id:action==='DECIDE'?'commander':t.assignees.join(','),
-      verdict:t.last_review_verdict||undefined,unlocks,reason:n.reason|| (action==='UNBLOCK'?t.risks?.slice(0,160):undefined),
+      verdict:t.last_review_verdict||undefined,unlocks,
+      ...(unlocks.length?{decision_ready:impact.ready.get(n.id)?.length||0}:{}),
+      reason:hints.get(n.id)||n.reason||(action==='UNBLOCK'?t.risks?.slice(0,160):undefined),
       rank:({DECIDE:6,UNBLOCK:5,REVIEW:4,ACK:3,WORK:2,WAIT:1})[action],cost:n.cost};
-  }).sort((a,b)=>b.rank-a.rank||b.unlocks.length-a.unlocks.length||b.cost-a.cost);
+  }).sort((a,b)=>b.rank-a.rank||(a.review_rank||0)-(b.review_rank||0)||b.unlocks.length-a.unlocks.length||b.cost-a.cost);
   result.open=queue.length;
   result.items=queue.slice(0,full?queue.length:12).map(({rank,cost,...x})=>x);
   if(!full)return result;
   result.spool_errors=store.db.prepare('SELECT count(*) n FROM deliveries').get().n;
   const home={...result,seats,checkpoints:service.checkpoints(project)};
   if(view==='home')return home;
-  return {...home,...chartData(nodes),...statsFor(timeline,seats),timeline:timeline.slice(-150),
+  return {...home,...chartData(nodes),...statsFor(timeline,seats,teams,project),timeline:timeline.slice(-150),
     evidence:service.ledger.list(project)};
 }

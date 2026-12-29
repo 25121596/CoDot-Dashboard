@@ -55,8 +55,14 @@ export class CodexUsageScanner {
     if (!fs.existsSync(this.cachePath)) return;
     try {
       const raw = JSON.parse(fs.readFileSync(this.cachePath, 'utf8'));
-      if (raw?.version !== 1 || raw.sessionsDir !== this.sessionsDir) return;
+      if (![1,2,3].includes(raw?.version) || raw.sessionsDir !== this.sessionsDir) return;
       for (const [fp, entry] of Object.entries(raw.files || {})) {
+        // Revalidate recent logs parsed before we rejected missing or invalid
+        // usage. Preserve older totals outside the rolling scan window.
+        if (raw.version < 3) {
+          entry.latestRateLimits = null;
+          entry.offset = 0;
+        }
         this.fileCache.set(fp, entry);
       }
     } catch {
@@ -72,7 +78,7 @@ export class CodexUsageScanner {
       }
       fs.writeFileSync(
         this.cachePath,
-        JSON.stringify({ version: 1, sessionsDir: this.sessionsDir, files }),
+        JSON.stringify({ version: 3, sessionsDir: this.sessionsDir, files }),
         'utf8'
       );
     } catch {
@@ -125,7 +131,8 @@ export class CodexUsageScanner {
         continue;
       }
 
-      const startOffset = cached && fileInfo.size >= cached.offset ? cached.offset : 0;
+      const startOffset = cached && (fileInfo.size > cached.size ||
+        fileInfo.size === cached.size && fileInfo.mtimeMs === cached.mtimeMs) ? cached.offset : 0;
       const entry = startOffset > 0
         ? cached
         : {
@@ -165,10 +172,13 @@ export class CodexUsageScanner {
       this.saveCache();
     }
 
-    const todayKey = localDayKey(new Date(now));
+    const localDate = new Date(now);
+    const todayKey = localDayKey(localDate);
     const last7Keys = new Set();
-    for (let i = 0; i < 7; i++) {
-      last7Keys.add(localDayKey(new Date(now - i * DAY_MS)));
+    // A local day can contain 23 or 25 hours. Use calendar dates for both
+    // the aggregate and chart, including days around the DST transition.
+    for (let i = 6; i >= 0; i--) {
+      last7Keys.add(localDayKey(new Date(localDate.getFullYear(),localDate.getMonth(),localDate.getDate()-i,12)));
     }
 
     const today = emptyTotals();
@@ -207,18 +217,14 @@ export class CodexUsageScanner {
     }
 
     // Emit exact 7 calendar days ending at todayKey so the chart always matches last_7d.
-    const byDay = [];
-    for (let i = 6; i >= 0; i--) {
-      const k = localDayKey(new Date(now - i * DAY_MS));
-      byDay.push({ day: k, ...(dayMap.get(k) || emptyTotals()) });
-    }
+    const byDay = Array.from(last7Keys,day=>({day,...(dayMap.get(day)||emptyTotals())}));
 
     const byModel = [...modelMap.entries()]
       .map(([model, totals]) => ({ model, ...totals }))
       .sort((a, b) => b.total_tokens - a.total_tokens);
 
     const nowSec = Math.floor(now / 1000);
-    const rateLimits = bestRateLimits ? annotateRateLimitsExpiry(bestRateLimits, nowSec) : null;
+    const rateLimits = bestRateLimits ? annotateRateLimitsExpiry(bestRateLimits, nowSec, bestRateTs / 1000) : null;
 
     this.lastSummary = {
       available: true,
@@ -247,24 +253,26 @@ function inferDateMsFromPath(filePath) {
   return Number.isNaN(d.getTime()) ? 0 : d.getTime();
 }
 
-function annotateWindowExpiry(win, nowSec) {
+function annotateWindowExpiry(win, nowSec, sampledAt) {
   if (!win) return null;
-  const resetsAt = win.resets_at ? Number(win.resets_at) : null;
-  const expired = Boolean(resetsAt && nowSec >= resetsAt);
-  const rawPct = Number(win.used_percent || 0);
+  const expired = win.resets_at != null ? nowSec >= win.resets_at
+    : Boolean(win.window_minutes && sampledAt && nowSec >= sampledAt + win.window_minutes * 60);
+  const rawPct = win.used_percent;
   return {
     ...win,
     expired,
     last_reported_used_percent: rawPct,
-    used_percent: expired ? 0 : rawPct,
+    // Keep the legacy expired-window field for existing clients. The dashboard
+    // displays expiry, never this placeholder as a fresh measurement.
+    used_percent: expired && rawPct != null ? 0 : rawPct,
   };
 }
 
-function annotateRateLimitsExpiry(rl, nowSec) {
+function annotateRateLimitsExpiry(rl, nowSec, sampledAt) {
   return {
     ...rl,
-    primary: annotateWindowExpiry(rl.primary, nowSec),
-    secondary: annotateWindowExpiry(rl.secondary, nowSec),
+    primary: annotateWindowExpiry(rl.primary, nowSec, sampledAt),
+    secondary: annotateWindowExpiry(rl.secondary, nowSec, sampledAt),
   };
 }
 
@@ -339,6 +347,23 @@ function scanFileIncremental(filePath, startOffset, fileSize, entry) {
   return { nextOffset: offset - leftover.length };
 }
 
+function tokenCounts(usage) {
+  if (!usage || typeof usage !== 'object') return null;
+  const counts = {};
+  for (const name of ['input_tokens','output_tokens','cached_input_tokens','cache_write_input_tokens',
+    'reasoning_output_tokens','total_tokens']) {
+    const value = usage[name];
+    if (value !== undefined && (!Number.isSafeInteger(value) || value < 0)) return null;
+    counts[name] = value ?? 0;
+  }
+  if (usage.total_tokens === undefined) {
+    if (usage.input_tokens === undefined && usage.output_tokens === undefined) return null;
+    counts.total_tokens = counts.input_tokens + counts.output_tokens;
+    if (!Number.isSafeInteger(counts.total_tokens)) return null;
+  }
+  return counts;
+}
+
 function processLine(lineBuf, entry, seenSet) {
   if (lineBuf.length < 20) return;
   const line = lineBuf.toString('utf8');
@@ -357,86 +382,66 @@ function processLine(lineBuf, entry, seenSet) {
   const dayKey = Number.isNaN(tsMs) ? 'unknown' : localDayKey(new Date(tsMs));
 
   if (obj.type === 'token_usage_record' && obj.payload?.usage) {
+    const counts = tokenCounts(obj.payload.usage);
+    if (!counts) return;
     const respId = obj.payload.response_id;
     if (respId) {
       if (seenSet.has(respId)) return;
       seenSet.add(respId);
     }
     entry.hasUsageRecord = true;
-    const u = obj.payload.usage;
-    const delta = {
-      input_tokens: Number(u.input_tokens || 0),
-      cached_input_tokens: Number(u.cached_input_tokens || 0),
-      cache_write_input_tokens: Number(u.cache_write_input_tokens || 0),
-      output_tokens: Number(u.output_tokens || 0),
-      reasoning_output_tokens: Number(u.reasoning_output_tokens || 0),
-      total_tokens: Number(u.total_tokens || (Number(u.input_tokens || 0) + Number(u.output_tokens || 0))),
-      calls: 1,
-    };
+    const delta = { ...counts, calls: 1 };
     addTotals(entry.totals, delta);
     if (!entry.days[dayKey]) entry.days[dayKey] = emptyTotals();
     addTotals(entry.days[dayKey], delta);
     const model = String(obj.payload.model || 'unknown');
-    if (!entry.models[model]) entry.models[model] = emptyTotals();
+    if (!Object.hasOwn(entry.models,model)) Object.defineProperty(entry.models,model,
+      {value:emptyTotals(),enumerable:true,configurable:true,writable:true});
     addTotals(entry.models[model], delta);
     return;
   }
 
   if (obj.type === 'event_msg' && obj.payload?.type === 'token_count') {
     const info = obj.payload.info;
-    if (obj.payload.rate_limits && (!Number.isNaN(tsMs) ? tsMs : Date.now()) >= (entry.latestRateTs || 0)) {
+    if (obj.payload.rate_limits && Number.isFinite(tsMs) && tsMs >= (entry.latestRateTs || 0)) {
       entry.latestRateLimits = sanitizeRateLimits(obj.payload.rate_limits);
-      entry.latestRateTs = !Number.isNaN(tsMs) ? tsMs : Date.now();
+      entry.latestRateTs = tsMs;
       entry.latestContextWindow = info?.model_context_window || entry.latestContextWindow;
     }
 
     // Fallback delta tracking for older sessions that lack token_usage_record.
-    const cum = info?.total_token_usage;
+    const cum = tokenCounts(info?.total_token_usage);
     if (cum) {
       const prev = entry.lastFallbackCum || emptyTotals();
-      const delta = {
-        input_tokens: Math.max(0, Number(cum.input_tokens || 0) - Number(prev.input_tokens || 0)),
-        cached_input_tokens: Math.max(0, Number(cum.cached_input_tokens || 0) - Number(prev.cached_input_tokens || 0)),
-        cache_write_input_tokens: Math.max(0, Number(cum.cache_write_input_tokens || 0) - Number(prev.cache_write_input_tokens || 0)),
-        output_tokens: Math.max(0, Number(cum.output_tokens || 0) - Number(prev.output_tokens || 0)),
-        reasoning_output_tokens: Math.max(0, Number(cum.reasoning_output_tokens || 0) - Number(prev.reasoning_output_tokens || 0)),
-        total_tokens: Math.max(0, Number(cum.total_tokens || 0) - Number(prev.total_tokens || 0)),
-        calls: Number(cum.total_tokens || 0) > Number(prev.total_tokens || 0) ? 1 : 0,
-      };
-      if (delta.total_tokens > 0) {
+      const delta = {calls:1};
+      for (const key of Object.keys(cum)) delta[key] = Math.max(0,cum[key]-(prev[key]||0));
+      if (delta.total_tokens > 0 || !entry.lastFallbackCum) {
         addTotals(entry.fallbackTotals, delta);
         if (!entry.fallbackDays[dayKey]) entry.fallbackDays[dayKey] = emptyTotals();
         addTotals(entry.fallbackDays[dayKey], delta);
       }
-      entry.lastFallbackCum = {
-        input_tokens: Number(cum.input_tokens || 0),
-        cached_input_tokens: Number(cum.cached_input_tokens || 0),
-        cache_write_input_tokens: Number(cum.cache_write_input_tokens || 0),
-        output_tokens: Number(cum.output_tokens || 0),
-        reasoning_output_tokens: Number(cum.reasoning_output_tokens || 0),
-        total_tokens: Number(cum.total_tokens || 0),
-      };
+      entry.lastFallbackCum = cum;
     }
   }
 }
 
 function sanitizeRateLimits(rl) {
+  const number = x => typeof x === 'number' || (typeof x === 'string' && x.trim()) ? Number(x) : NaN;
+  const clean = win => {
+    if (!win || typeof win !== 'object') return null;
+    const percent = number(win.used_percent);
+    const minutes = number(win.window_minutes);
+    const reset = number(win.resets_at);
+    return {
+      used_percent: Number.isFinite(percent) && percent >= 0 && percent <= 100 ? percent : null,
+      window_minutes: Number.isSafeInteger(minutes) && minutes > 0 ? minutes : null,
+      resets_at: Number.isSafeInteger(reset) && reset > 0 ? reset : null,
+    };
+  };
   return {
     plan_type: rl.plan_type || null,
-    primary: rl.primary
-      ? {
-          used_percent: Number(rl.primary.used_percent || 0),
-          window_minutes: Number(rl.primary.window_minutes || 300),
-          resets_at: rl.primary.resets_at ? Number(rl.primary.resets_at) : null,
-        }
-      : null,
-    secondary: rl.secondary
-      ? {
-          used_percent: Number(rl.secondary.used_percent || 0),
-          window_minutes: Number(rl.secondary.window_minutes || 10080),
-          resets_at: rl.secondary.resets_at ? Number(rl.secondary.resets_at) : null,
-        }
-      : null,
+    primary: clean(rl.primary),
+    secondary: clean(rl.secondary),
     rate_limit_reached_type: rl.rate_limit_reached_type || null,
   };
 }

@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
+import { pathToFileURL } from 'node:url';
 import { loadOrCreateConfig } from '../../src/core/config.mjs';
 import { runWorker, generate, readProfile } from './worker.mjs';
 import { createCodotServer } from '../../src/adapters/server.mjs';
@@ -52,6 +53,109 @@ const listen=async server=>{
   await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
   return 'http://127.0.0.1:'+server.address().port;
 };
+
+async function localModel(t,reply) {
+  const calls=[];
+  const server=http.createServer(async(req,res)=>{
+    let body='';
+    for await(const chunk of req)body+=chunk;
+    calls.push({path:req.url,body});
+    res.end(JSON.stringify(reply(req.url)));
+  });
+  const url=await listen(server);
+  t.after(()=>{server.closeAllConnections();server.close()});
+  return {url,calls};
+}
+
+for (const stage of ['/api/tags','/api/chat']) test('R1 cancellation during '+stage+' releases only its own stopped writer',async t=>{
+  const {dir,service:s,store}=makeEnv();
+  t.after(()=>{store.close();fs.rmSync(dir,{recursive:true,force:true})});
+  const agent='worker-2',model='deepseek-r1:1.5b';
+  const {url,calls}=await localModel(t,route=>{
+    if(route===stage)s.cancelTask('A');
+    return route==='/api/tags'?{models:[{name:model}]}:{model,message:{content:'late answer'}};
+  });
+  const profile=path.join(dir,'profile.json');
+  fs.writeFileSync(profile,JSON.stringify({model,endpoint:url+'/api/chat',protocol:'ollama',max_tokens:200}));
+  const api=async(method,route,args)=>{
+    if(route==='/api/pulse')return s.runtime.pulse(args);
+    if(route==='/api/messages')return s.sendMessage(args,'runner');
+    if(route==='/api/confirm_stopped')return s.confirmStopped(args,'runner');
+    throw Error('Unexpected route '+route);
+  };
+  s.createTask(job('A',agent,{model,resource_locks:['gpu']}));
+  await runWorker(api,{agent,profile,once:true});
+  assert.equal(store.getTask('A').status,'CANCELLED');
+  assert.deepEqual(calls.map(c=>c.path),stage==='/api/tags'?['/api/tags']:['/api/tags','/api/chat']);
+  assert.deepEqual(s.pendingStops(),[]);
+  assert.equal(store.listMessages({type:'STOPPED'}).length,1);
+  assert.equal(store.listMessages({type:'RESULT'}).length,0);
+  assert.equal(store.listMessages({type:'BLOCKED'}).length,0);
+});
+
+test('the standalone worker preserves literal think tags from a generic model',async t=>{
+  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'codot-worker-'));
+  t.after(()=>fs.rmSync(dir,{recursive:true,force:true,maxRetries:3}));
+  const copy=path.join(dir,'extras','worker','worker.mjs');
+  fs.mkdirSync(path.dirname(copy),{recursive:true});
+  fs.copyFileSync(new URL('./worker.mjs',import.meta.url),copy);
+  const worker=await import(pathToFileURL(copy).href);
+  const content='<think>literal</think> is an example of tagged text.';
+  const {url}=await localModel(t,()=>({model:'translator',choices:[{message:{content},finish_reason:'stop'}]}));
+  const profile={endpoint:url+'/v1/chat/completions',protocol:'chat',model:'translator',max_tokens:100};
+  const result=await worker.generate(profile,{objective:'Explain the markup'});
+  assert.equal(result.evidence,content);
+});
+
+test('a loopback Ollama cloud tag cannot receive the worker objective',async t=>{
+  const model='deepseek-r1:cloud';
+  const {url,calls}=await localModel(t,()=>({models:[{name:model,remote_model:model,remote_host:'cloud.invalid'}]}));
+  const profile={endpoint:url+'/api/chat',protocol:'ollama',model,max_tokens:100};
+  await assert.rejects(generate(profile,{objective:'private text',allow_remote:false}),/local R1 tag unavailable/);
+  assert.deepEqual(calls,[{path:'/api/tags',body:''}]);
+});
+
+for(const protocol of ['ollama','chat'])test(protocol+' worker requires a verified R1 model and a complete answer',async t=>{
+  const model='deepseek-r1:1.5b';
+  let reply;
+  const {url}=await localModel(t,path=>path==='/api/tags'?{models:[{name:model}]}:reply);
+  const endpoint=url+(protocol==='ollama'?'/api/chat':'/v1/chat/completions');
+  const run=()=>generate({protocol,endpoint,model,max_tokens:100},{objective:'sample'});
+  const message={content:'<think>internal</think>answer'};
+  const completion=reason=>protocol==='ollama'?{message,done:true,done_reason:reason}:
+    {choices:[{message,finish_reason:reason}]};
+  reply=completion('stop');
+  await assert.rejects(run(),/Unexpected response model/);
+  reply.model='different';
+  await assert.rejects(run(),/Unexpected response model/);
+  reply={model,...completion('error')};
+  await assert.rejects(run(),/generation failed/);
+  reply={model,...completion('stop'),error:'interrupted'};
+  await assert.rejects(run(),/generation failed/);
+  reply={model,...completion('stop')};
+  assert.equal((await run()).evidence,'answer');
+});
+
+test('missing worker telemetry and pricing stay distinct from explicitly reported zero',async()=>{
+  let usage;
+  const model=http.createServer((req,res)=>{
+    req.resume();
+    res.end(JSON.stringify({choices:[{message:{content:'ok'}}],usage}));
+  });
+  try{
+    const endpoint=await listen(model);
+    const generateUsage=async profile=>(await generate({endpoint,protocol:'chat',model:'sample',max_tokens:10,
+      ...profile},{objective:'test'})).model_usage;
+    assert.equal(await generateUsage(),undefined);
+    usage={prompt_tokens:5};
+    assert.equal(await generateUsage({input_usd_per_million:1,output_usd_per_million:2}),undefined);
+    usage={total_tokens:12};
+    assert.deepEqual(await generateUsage({input_usd_per_million:1,output_usd_per_million:2}),{total_tokens:12});
+    usage={prompt_tokens:0,completion_tokens:0};
+    assert.deepEqual(await generateUsage(),{total_tokens:0});
+    assert.deepEqual(await generateUsage({input_usd_per_million:0,output_usd_per_million:0}),{total_tokens:0,cost_usd:0});
+  }finally{model.closeAllConnections();model.close()}
+});
 for(const protocol of ['chat','ollama'])scenario(protocol+' loopback runner checks authorization, returns text, sleeps and reports usage',async({s,d,config,dir,create})=>{
   const calls=[];
   const server=createCodotServer(config,s);

@@ -123,6 +123,11 @@ if ! "$NODE_BIN" -e "const m=(process.versions.node||'').split('.').map(Number);
   exit 1
 fi
 
+if ! "$NODE_BIN" --no-warnings -e "try{require('node:sqlite')}catch{process.exit(1)}"; then
+  echo "CoDot requires a Node.js runtime with node:sqlite enabled. Check NODE_OPTIONS and the active Node.js installation." >&2
+  exit 1
+fi
+
 TMP_DIR="$(mktemp -d)"
 trap 'rm -rf "$TMP_DIR"' EXIT
 

@@ -28,7 +28,7 @@ function locate(root,name,output,p) {
   const physical=path.join(parent,path.basename(file));
   for(const target of new Set([file,physical])){
     const matches=x=>/[?*]/.test(x)
-      ? path.matchesGlob(path.relative(real,target),path.normalize(x))
+      ? path.matchesGlob(normalize(path.relative(real,target)),normalize(x))
       : within(path.resolve(real,x),target);
     if((p.forbidden_paths||[]).some(matches) || (output && !p.allowed_paths?.some(matches)))
       throw Error('Evidence outside allowed scope: '+name);
@@ -107,6 +107,10 @@ export class Ledger {
       });
   }
   validate(p) {
+    if (p.dependency_mode !== undefined && !['revision','order_only'].includes(p.dependency_mode))
+      throw Error('Expected dependency_mode revision or order_only');
+    if (p.require_evidence !== undefined && typeof p.require_evidence !== 'boolean')
+      throw Error('Expected a boolean require_evidence');
     for(const k of ['track_inputs','track_outputs']){
       if(p[k]!=null && (!Array.isArray(p[k])||p[k].length>64||p[k].some(x=>typeof x!=='string'||!x)))
         throw Error('Expected up to 64 evidence paths');
@@ -124,19 +128,23 @@ export class Ledger {
     const parents=[];
     const context=verification();
     delete p.cache_candidate;
-    for(const id of new Set([...(p.depends_on||[]),...(p.integrates||[]).map(i=>i.task_id),p.precheck_of].filter(Boolean))){
+    // Order-only prerequisites gate dispatch, but their output is not consumed.
+    // Integrations and prechecks always retain their separate handoff checks.
+    const dependencies=p.dependency_mode==='order_only'?[]:p.depends_on||[];
+    for(const id of new Set([...dependencies,...(p.integrates||[]).map(i=>i.task_id),p.precheck_of].filter(Boolean))){
       const t=this.store.getTask(id);
       if(!t)throw Error('Missing input '+id);
       // Dependencies without file tracking still contribute a specific revision.
       const tracked=!!this.check(id,t.revision,context);
-      parents.push({id,rev:t.revision,tracked});
+      parents.push({id,rev:t.revision,project:t.project_id,tracked});
     }
-    if(!parents.some(x=>x.tracked)&&!p.track_inputs?.length&&!p.track_outputs?.length)return;
+    // A text-only dependency needs a revision boundary, not a synthetic file.
+    if(!dependencies.length&&!parents.some(x=>x.tracked)&&!p.track_inputs?.length&&!p.track_outputs?.length)return;
     const root=m.workspace_root;
     const inputs=fingerprint(root,p.track_inputs||[],p,context);
     const signature=p.cache_key?key([m.project_id,root,p.cache_key,p.objective,p.inputs,p.acceptance,p.model,
       p.effort,p.deliverables,inputs,p.track_outputs,parents,p.kind,p.prepare_for,p.precheck_of,
-      p.integrates,p.depends_on]):null;
+      p.integrates,p.depends_on,m.workspace_binding]):null;
     const previous=signature&&this.db.prepare(`SELECT e.id,e.rev FROM evidence_ledger e
       JOIN tasks t ON t.task_id=e.id AND t.revision=e.rev AND t.status='DONE'
       WHERE e.signature=? AND e.approved=1 ORDER BY e.rowid DESC LIMIT 1`).get(signature);
@@ -161,10 +169,13 @@ export class Ledger {
     try {
       const t=this.store.getTask(id),m=entry.manifest;
       if(t?.revision!==rev||['CANCELLED','BLOCKED'].includes(t.status))throw Error('Superseded or unavailable: '+id);
+      this.store.assertWorkspace(t);
       const p=this.assigned(id,rev);
       for(const parent of m.parents){
+        const task=this.db.prepare('SELECT project_id,revision,status FROM tasks WHERE task_id=?').get(parent.id);
+        if(parent.project!==undefined&&task?.project_id!==parent.project)
+          throw Error('Superseded project for dependency: '+parent.id);
         if(parent.tracked===false){
-          const task=this.store.getTask(parent.id);
           if(task?.revision!==parent.rev||!['PENDING_REVIEW','PENDING_FINAL','DONE'].includes(task.status))
             throw Error('Superseded or unavailable: '+parent.id);
         }else if(!this.check(parent.id,parent.rev,context)?.manifest.outputs)
@@ -233,8 +244,10 @@ export class Ledger {
         throw Error('Will not overwrite changed output: '+name);
       return {name,file,source,exists};
     });
+    this.store.assertWorkspace(t);
     for(const {file,source,exists} of files)if(!exists)fs.copyFileSync(source,file,fs.constants.COPYFILE_EXCL);
-    return {artifacts:files.map(x=>x.name),evidence:'Reused verified output '+old.id+' r'+old.rev};
+    return {artifacts:files.map(x=>x.name),evidence:'Reused verified output '+old.id+' r'+old.rev,
+      executor:'cache',...(p.model ? {model:p.model} : {})};
   }
   audit(project,file) {
     const rows=this.list(project);
