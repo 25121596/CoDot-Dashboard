@@ -6,13 +6,15 @@
 | --- | --- | --- |
 | 在本机运行指定 R1 模型 | `provider="r1"` | 先查本地 Ollama 标签，发送时指定完整模型 ID，并核对响应中的模型 ID |
 | 通过已有桥接联系 DeepSeek Harness | `provider="dsh"` | 先查连接状态，沿用关联会话的模型。桥接本身无法保证对端是 R1 |
-| 将一个模型的回答作为可审计的任务成果 | [独立执行端](../extras/worker/README.md) | 为指定席位和任务设置相同型号。交付后仍须独立首验和指挥端终审 |
+| 将一个模型的回答作为可审计的任务成果 | 独立执行端，见源码中的 `extras/worker/README.md` | 为指定席位和任务设置相同型号。交付后仍须独立首验和指挥端终审 |
 
 直接对话只发送你提供的文本和必要的协议字段，不会自动读取项目文件、附加聊天历史、执行返回内容或生成审核决定。远程处理需要明确授权，额度和计费由实际执行的客户端或服务决定。CoDot 没有读取 Dot 账户余额的接口。
 
 ## 本机 R1
 
-先启动本地 Ollama 并准备所需模型。以下命令在仓库根目录运行。使用安装版时可将 `node src/cli.mjs` 换为 `codot`。需要从源码启动本地中转时，在另一个终端运行 `node src/cli.mjs serve`。
+在 Codex 中使用前，先用 `node src/cli.mjs mcp-status` 检查已有配置。要注册本分支的 MCP，可运行 `node src/cli.mjs mcp-install` 并重启 Codex。若已有手动配置，请先核对其路径。该命令只配置 MCP，不更新已安装的插件技能。切换版本时请参阅 [本分支使用要点](../README.md#coordination)。
+
+先启动本地 Ollama 并准备所需模型。以下命令在包含本功能的源码根目录运行。只有安装了从这份源码构建的版本才能改用 `codot`。检查端口上是否有旧版中转运行，避免新旧服务共用同一数据目录。需要时在另一个终端运行 `node src/cli.mjs serve` 并开启 CoDot。
 
 ```sh
 node src/cli.mjs deepseek status --provider r1
@@ -35,7 +37,7 @@ node src/cli.mjs deepseek ask --provider r1 --model deepseek-r1:1.5b --text "只
 | `CODOT_R1_API_KEY` | 仅供显式指定的 Chat Completions 端点使用。不要写入项目、命令参数或消息正文 |
 | `CODOT_R1_ALLOW_REMOTE` | 外部服务必须使用 HTTPS，设置此变量为 `1`，且每次发送同时传入 `allow_remote=true` 或 CLI 的 `--allow-remote` |
 
-端点不接受内嵌凭据、查询参数或片段，不跟随重定向。非本机 Ollama 的状态查询仅返回 `configured` 和 `verified:false`，不会发送凭据探测远程服务。若供应方只提供不指明 R1 的通用推理别名，请先核对可用的实际模型 ID。
+端点不接受内嵌凭据、查询参数或片段，不跟随重定向。只有本机 Ollama 会探测模型列表。其他端点（包括本机 Chat Completions）的状态仅返回 `configured` 和 `verified:false`，查询时不会发送凭据。若供应方只提供不指明 R1 的通用推理别名，请先核对可用的实际模型 ID。
 
 ## 使用已关联的 DSH 会话
 

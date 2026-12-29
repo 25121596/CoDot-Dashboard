@@ -42,13 +42,13 @@ File client ← spool/inbox ←────────────────�
 
 ## 模型与用量边界
 
-- 调度服务不主动调用模型。MCP 或 CLI 显式发起的对话由客户端适配器处理，发送前检查 CoDot 开关。对话只发送指定文本，不自动附加项目文件，也不产生任务交付或验收决定。可选的 [独立执行端](../extras/worker/README.md) 另行运行并占用专用席位。
+- 调度服务不主动调用模型。MCP 或 CLI 显式发起的对话由客户端适配器处理，发送前检查 CoDot 开关。对话只发送指定文本，不自动附加项目文件，也不产生任务交付或验收决定。可选的独立执行端另行运行并占用专用席位，见源码中的 `extras/worker/README.md`。安装包不含该执行端。
 - `src/adapters/dsh.mjs` 只连接本机 DSH 桥。关联的 Harness 会话可能使用远程处理，提问须显式设置 `allow_remote=true`。投递结果不明时用原 `request_id` 查状态，避免重复发送。DSH 沿用关联会话的模型。
 - `deepseek.mjs` 支持 Ollama 和兼容 Chat Completions 的接口。直连 R1 须指定准确模型 ID 并核对响应模型。本机 Ollama 还会先核实已安装的本地标签。远程端点须使用 HTTPS，并同时在环境和本次请求中授权。
 - `src/core/codexUsage.mjs` 增量读取本机 Codex 会话日志。配额窗口取自最近的 `rate_limits` 样本，CoDot 开启期间的用量增量包含其他会话。`flow.mjs` 按 `RESULT` 中的 `payload.model_usage` 汇总执行端上报的用量与费用，缺报项保持未知。
 
 ## 持续集成与发布
 
-[回归工作流](../.github/workflows/ci.yml) 对拉取请求和推送到主分支的变更使用只读仓库权限，在 Windows 和 Ubuntu 上用 Node.js 22.13.0 与 24.x 运行 `npm run test:ci`，核对生成的 MCP 参考并测试主程序与可选执行端。Windows 的 Node.js 24.x 作业还验证安装器和托盘。
+源码中的回归工作流 `.github/workflows/ci.yml` 对拉取请求和推送到主分支的变更使用只读仓库权限，在 Windows 和 Ubuntu 上用 Node.js 22.13.0 与 24.x 运行 `npm run test:ci`，核对生成的 MCP 参考并测试主程序与可选执行端。Windows 的 Node.js 24.x 作业还验证安装器和托盘。
 
-[发布工作流](../.github/workflows/release.yml) 可手动启动或由 `v*` 标签触发。测试后构建 Windows 安装器和托盘、通用 ZIP、Debian 包与通用 tar.gz，检查 Windows 首次运行、托盘提醒和 Linux 包入口，再汇总安装脚本并生成 `SHA256SUMS.txt`。仅在标签与项目版本匹配且构建通过时发布 GitHub Release。
+源码中的发布工作流 `.github/workflows/release.yml` 可手动启动或由 `v*` 标签触发。测试后构建 Windows 安装器和托盘、通用 ZIP、Debian 包与通用 tar.gz，检查 Windows 首次运行、托盘提醒和 Linux 包入口，再汇总安装脚本并生成 `SHA256SUMS.txt`。仅在标签与项目版本匹配且构建通过时发布 GitHub Release。

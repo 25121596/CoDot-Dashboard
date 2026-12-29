@@ -110,20 +110,20 @@
 | `timestamp` | ISO 8601 时间戳 |
 | `payload` | 按消息类型承载的结构化内容 |
 
-**`ASSIGN` 必填项**：
+**`ASSIGN` 协作建议**
 - `objective`：具体目标、分工与步骤
 - `inputs`：输入文件路径、版本或上下文引用
-- `constraints`：允许修改范围（`allowed_paths`）、禁止修改文件（`forbidden_paths`）、资源与时间限制
+- 允许修改的范围单列在 `payload.allowed_paths`。调用 MCP 时使用任务顶层 `allowed_paths`。其他限制可在 `constraints` 中说明。
 - `deliverables`：期望输出路径及格式
 - `acceptance`：可验证的成功条件
 
-**`ACK` / `PROGRESS` / `BLOCKED` / `RESULT` 必填项**：
+**`ACK` / `PROGRESS` / `BLOCKED` / `RESULT` 按阶段提供适用信息**
 - `status`：`RECEIVED` / `RUNNING` / `BLOCKED` / `DONE` / `CANCELLED`
 - `artifacts`：产物本地绝对路径列表（可附哈希校验）
 - `evidence`：命令、测试结果、日志路径或客观结论
 - `risks`：未验证项、阻塞原因或待决策事项
 
-**`REVIEW` 必填项**：
+**`REVIEW` 验收建议**
 - `verdict`：`PASS` / `REWORK` / `ESCALATE`
 - `checked_revision`：所验收的具体修订号
 - `evidence`：核对过的文件、日志与测试证据
@@ -131,7 +131,7 @@
 
 ### 5.3 幂等、修订与停工语义
 
-1. **幂等去重**：收到相同 `message_id`，或同一 `(project_id, task_id, revision, type, from)` 的重复消息时，直接沿用现有状态并忽略，不重复执行，不再回复 ACK。
+1. **幂等去重**　相同请求重试时沿用原 `message_id`，将同一标识用于不同目标或内容可能被拒绝。同一项目、任务和修订下，常规回执按消息类型和发送者去重。进度和提醒可用新标识追加，`STOPPED` 按受影响席位去重。升级后指挥端可引用准确的 `review_seq` 另行提交一次 `REWORK`。重复派工不得重复执行。
 2. **修订替代**：指挥端如需变更需求或要求返工，必须发布递增的 `revision` 并填入 `supersedes` 指向旧修订号，写明变更差异；旧修订及其回报保留在日志中仅供追溯。指挥端提交 REWORK 后由任务池自动递增修订并重新调度，执行席须等新 ASSIGN 到达再开始返工。
 3. **停工流程**　用户要求停止时，指挥端停止新增派工并下发 `CANCEL`。执行席须停止写入、核实子进程并回报已产出文件。用 `codot_pending_stops` 查询仍占用的路径和资源。仅由对应执行席或已核实停写的指挥端，用 `codot_confirm_stopped` 逐席提交正确的任务、修订、席位和 `stopped=true`。超时只作提醒。
 
@@ -139,7 +139,7 @@
 
 - **大文件不入消息**：源码、原始数据、实验产物、文档和模型均保存在 `workspace_root` 下；消息中仅传路径、摘要与校验值。
 - **写边界隔离**：
-  - 并行多代理任务必须在 `ASSIGN.constraints.allowed_paths` 中明确**互不重叠的文件/目录所有权**；
+  - 并行多代理任务必须在 `ASSIGN` 信封的 `payload.allowed_paths` 中明确**互不重叠的文件/目录所有权**；
   - 若项目需要直接在同一目录迭代（不保留多套版本副本），仍须由派工单锁死写入边界，避免并发覆盖冲突；
   - 若任务彼此独立且无需同目录覆盖，推荐使用 `.codot/runs/<task_id>/` 保存日志、校验与临时输出。
 - **首发验证原则**　在新环境先用一张只读或小改动测试单验证派工、接收、回报、独立首验、指挥端终审与日志审计。至少准备一名执行者和另一名可独立首验的成员。

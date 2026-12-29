@@ -36,11 +36,13 @@
 
 ## 本分支使用要点
 
-**先核对项目和派工计划。** 用 `codot_connect` 或 `codot_save_project` 登记项目，派工时显式传 `project_id`。CLI 支持 `--project`。未知标志、未登记项目和相互冲突的路径会被拒绝。项目改址后使用新任务 ID，原单仍保留历史路径。
+**从旧版切换时先核对实际运行的代码。** 这份源码和已发布的 v0.3.0 可能使用同一版本号。请先确认本机中转和 MCP 都指向本分支。运行 `node src/cli.mjs charter` 查看受管宪章路径，核对内容并备份个人改动。若需刷新，可运行 `node src/cli.mjs charter inject`。同版本不会自动重写已有宪章。另行安装的插件技能也要核对来源。
 
-1. 将下方批量示例保存为 `batch.json`，先运行 `node src/cli.mjs preview --file batch.json` 或调用 `codot_preview_batch`。查看任务的项目、工作目录、排队原因和可选首验席。预演不派单，实际结果会随席位状态变化。
+**先核对项目和派工计划。** 用 `codot_connect` 或 `codot_save_project` 登记项目，派工时显式传 `project_id`。CLI 单项派工支持 `--project`，批量预演直接读取文件中的项目。未知标志、未登记项目和相互冲突的路径会被拒绝。项目改址后使用新任务 ID，原单仍保留历史路径。
+
+1. 将下方示例中的 `demo` 替换为已登记的项目 ID，保存为 `batch.json`，先运行 `node src/cli.mjs preview --file batch.json` 或调用 `codot_preview_batch`。查看任务的项目、工作目录、排队原因和可选首验席。预演不派单，实际结果会随席位状态变化。
 2. 用 `codot_create_batch` 正式提交。一张单指定多人时，每位执行者分别提交 `RESULT`，交齐后统一首验。需要动用全部六席时，将五个独立输入和一个集成任务拆成六张单。预留独立审核人。
-3. 对可重试的创建请求提供稳定的 `message_id`，CLI 用 `--message-id`。重试保留原参数和 ID。改变目标或主动发起下一修订时使用新 ID。
+3. 对可重试的创建请求提供稳定的 `message_id`，CLI 用 `--message-id`。重试保留原参数和 ID。批量重试须一起提交整批原始请求，每项沿用各自的 `message_id`。改变目标或主动发起下一修订时使用新 ID。
 4. 普通 `depends_on` 等待上游终审，并保存上游修订。若仅要求先后顺序，可设 `dependency_mode="order_only"`。上游取消会提示受影响的普通下游，指挥端可重建上游、替换依赖或单独取消下游。
 
 **写入范围与停工。** `allowed_paths` 和 `track_outputs` 都参与跨项目冲突检查。目录、通配符、已解析路径和同名 `resource_locks` 会影响能否并行。收到 `CANCEL` 后先停止写入和相关子进程。已开始工作的执行席可能继续占用路径和资源，超时提醒不会替代停写确认。
@@ -87,9 +89,9 @@ node src/cli.mjs confirm-stopped --project demo --task export-1 --rev 1 --seat w
 
 ```json
 {"tasks":[
-  {"task_id":"scene-ground","objective":"调整地面材质并提交文件","allowed_paths":["ground"]},
-  {"task_id":"scene-light","objective":"调整环境光并提交文件","allowed_paths":["light"]},
-  {"task_id":"scene-build","objective":"集成并提交同机位对比图","integrates":["scene-ground","scene-light"],"allowed_paths":["preview"],"resource_locks":["gpu"],"preferred_seat":"worker-6"}
+  {"project_id":"demo","task_id":"scene-ground","message_id":"scene-ground-req-1","objective":"调整地面材质并提交文件","allowed_paths":["ground"]},
+  {"project_id":"demo","task_id":"scene-light","message_id":"scene-light-req-1","objective":"调整环境光并提交文件","allowed_paths":["light"]},
+  {"project_id":"demo","task_id":"scene-build","message_id":"scene-build-req-1","objective":"集成并提交同机位对比图","integrates":["scene-ground","scene-light"],"allowed_paths":["preview"],"resource_locks":["gpu"],"preferred_seat":"worker-6"}
 ]}
 ```
 
@@ -193,11 +195,11 @@ MIT — 见 [LICENSE](LICENSE)。
 
 ## 本地待命与返工通知
 
-在每个执行端的常驻进程中接入 `node src/cli.mjs standby --agent worker-2`，替换为实际席位。标准输出每行一条 JSON 提醒，客户端按 task_id、revision、next_seq 查本地信封，确认仍为自己负责的有效任务后才执行并回 ACK。处理完后继续读下一行。断线自动重连，进程重启用 `--after 已处理序号` 恢复。监听本身不代表代理已接单。不要用脚本代替真实代理确认执行。
+在每个执行端的常驻进程中接入 `node src/cli.mjs standby --agent worker-2`，替换为实际席位。标准输出每行一条 JSON 提醒，用 `task_id`、`revision` 和消息序号查本地信封。优先使用 `notification_seq`，缺省时使用 `next_seq`。暂停时紧急通知可越序到达，始终用 `next_seq` 续读。确认派工仍有效且属于自己后才执行并回 ACK。处理完后继续读下一行。断线自动重连，进程重启用 `--after 已处理序号` 恢复。监听本身不代表代理已接单。不要用脚本代替真实代理确认执行。
 
 - MCP 客户端也可反复调用 `codot_standby`，指定 seat 和 after_seq，返回的 next_seq 用于续读。commander 默认只接收结果、评审、阻塞、超时和停工。自定义筛选用 `codot_wait_event` 的 recipient、types 与 compact=true。不同筛选条件分别维护游标。
 - 任务 90 秒未响应，服务在下一次后台检查向原席位与 relay 投递 WAKE。180 秒仍未响应，向 commander 投递 ACK_TIMEOUT。每席每修订各一次，不改变任务状态，不重发邮件。宿主不监听本地通知时不能唤起休眠模型。
-- 验收依 REVIEW_REQUEST 为准。收到 REVIEW_RELEASE 停止旧首验。CANCEL 优先，旧修订不得继续。待命客户端只读通知，实际任务仍需按授权执行。
+- 验收依 REVIEW_REQUEST 为准。收到 REVIEW_RELEASE 停止旧首验。收到 `CANCEL` 或 `STOP_REQUEST` 时优先停写，核实子进程已经停止后再按上文逐席确认。旧修订不得继续。待命客户端只读通知，实际任务仍需按授权执行。
 
 
 ## 六席全局调度
