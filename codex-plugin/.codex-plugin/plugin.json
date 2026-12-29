@@ -1,6 +1,6 @@
 {
   "name": "codot",
-  "version": "0.3.1",
+  "version": "0.3.2",
   "description": "Local relay & graphical dashboard tools for CoDot multi-agent workflows (replaces Gmail/Dotmail).",
   "author": {
     "name": "CoDot Contributors"

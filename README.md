@@ -1,8 +1,8 @@
-# CoDot Dashboard v0.3.1
+# CoDot Dashboard v0.3.2
 
 在 Codex 里交代任务，用一个本地看板查看多个项目、执行席和验收进度。支持按项目停工、断线恢复和本机 Codex 用量统计。看板通过本地服务协调工作，基础功能无需下载 AI 模型。
 
-> **v0.3.1 新增**　派工预演、逐席停写确认、依赖修订校验、按页读取历史、Linux `.deb` / `tar.gz` 独立包，以及可选的 [DeepSeek（直连模型）与 DSH 接口](docs/DEEPSEEK.md)（注：已发布的 `v0.3.1` 安装包直连仅限 `deepseek-r1`，放宽支持 `deepseek-v4.1-flash` 等任意合法模型 ID 见当前源码）。
+> **v0.3.2 新增**　直连模型适配器放宽支持任意合法准确模型 ID（如 `deepseek-v4.1-flash`、`deepseek-r1:1.5b` 等），统一本机 Ollama 云端标签拦截与 `<think>` 处理口径；CI 新增 Arch Linux 回归测试。详见 [模型接入指南](docs/DEEPSEEK.md)。
 
 [使用要点](#coordination) · [MCP 工具索引](docs/MCP.md) · [模型接入指南](docs/DEEPSEEK.md) · [从源码构建](#build-from-source)
 
@@ -10,7 +10,7 @@
 
 [Linux 与 macOS](#unix-quickstart) · [其他下载与校验值](https://github.com/25121596/CoDot-Dashboard/releases/latest) · [使用手册](docs/v0.3.0.md)
 
-以下步骤适用于 v0.3.1。若发布页显示较早版本，可按[该版说明](https://github.com/25121596/CoDot-Dashboard/releases/latest)安装，或从[本分支源码构建](#build-from-source)体验新功能。
+以下步骤适用于 v0.3.2。若发布页显示较早版本，可按[该版说明](https://github.com/25121596/CoDot-Dashboard/releases/latest)安装，或从[本分支源码构建](#build-from-source)体验新功能。
 
 1. **下载**发布页 Assets 中的 `CoDot-Setup-v版本号.exe`。Windows 只需要这一个文件。`CoDot.exe` 是托盘程序，不能单独安装。
 2. **双击并确认安装**。看板会自动打开。已有可用的 Node.js 会直接复用，缺少时安装器会在确认后下载并校验专用运行文件。首次补齐需要联网。
@@ -36,7 +36,7 @@
 
 ## 本分支使用要点
 
-**从旧版切换时先核对实际运行的代码。** 升级到 v0.3.1 后请先确认本机中转和 MCP 都指向新版。运行 `node src/cli.mjs charter` 查看受管宪章路径，核对内容并备份个人改动。若需刷新，可运行 `node src/cli.mjs charter inject`。同版本不会自动重写已有宪章。另行安装的插件技能也要核对来源。
+**从旧版切换时先核对实际运行的代码。** 升级到 v0.3.2 后请先确认本机中转和 MCP 都指向新版。运行 `node src/cli.mjs charter` 查看受管宪章路径，核对内容并备份个人改动。若需刷新，可运行 `node src/cli.mjs charter inject`。同版本不会自动重写已有宪章。另行安装的插件技能也要核对来源。
 
 **先核对项目和派工计划。** 用 `codot_connect` 或 `codot_save_project` 登记项目，派工时显式传 `project_id`。CLI 单项派工支持 `--project`，批量预演直接读取文件中的项目。未知标志、未登记项目和相互冲突的路径会被拒绝。项目改址后使用新任务 ID，原单仍保留历史路径。
 
