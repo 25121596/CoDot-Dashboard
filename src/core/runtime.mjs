@@ -131,6 +131,7 @@ export class Runtime {
   }
   brief({project_id,after_seq,limit=12,resume=false}={}){
     const out=overview(this.service,project_id,false,!resume&&after_seq!=null?'delta':null);
+    out.pending_stops=this.service.pendingStops(project_id);
     const max=Math.min(50,Math.max(1,Math.floor(Number(limit)||12)));
     if(resume){
       const checkpoints=this.checkpoints(project_id);

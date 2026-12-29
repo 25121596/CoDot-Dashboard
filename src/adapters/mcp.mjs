@@ -179,6 +179,10 @@ TOOLS.push(
       timeout_seconds:{type:'integer',minimum:0,maximum:300}}}}
 );
 const runtimeTools=[
+  ['pending_stops','List cancelled or blocked writers still holding a seat, paths or locks.',{project_id:string}],
+  ['confirm_stopped','Confirm an actual stop for one writer. Only the affected seat or a commander who verified the stop can release its resources.',
+    {task_id:string,revision:integer,project_id:string,seat:string,from:string,stopped:{type:'boolean',const:true},message_id:string},
+    ['task_id','revision','seat','from','stopped']],
   ['connect','Connect the current project to the local dashboard. Pass its absolute workspace root. Reuses the existing project or registers a new one. Does not dispatch work.',
     {workspace_root:string,project_id:string},['workspace_root']],
   ['review_inbox','Review evidence without replaying the event log. Commander: pending finals, optional wait for the first one. Reviewer: current head only, explicitly claim with claim=true. Read full evidence if truncated. Never approves.',
@@ -196,7 +200,7 @@ const runtimeTools=[
 for(const [name,description,properties,required=[]] of runtimeTools)
   TOOLS.push({name:'codot_'+name,description,inputSchema:{type:'object',properties,required}});
 TOOLS.push(
-  {name:'codot_create_batch',description:'Queue up to 24 new tasks together (balanced 12, eco 3). Use integrates on a separate build task to collect sibling results before joint review.',
+  {name:'codot_create_batch',description:'Queue up to 24 new tasks together (balanced 12, eco 3). Each assignee must deliver. Use integrates on a separate build task to collect sibling results before joint review.',
    inputSchema:{type:'object',required:['tasks'],properties:{tasks:{type:'array',maxItems:24,items:{
      type:'object',required:['task_id','objective'],properties:{...taskSchema.properties,prepare_for:string,precheck_of:string,integrates:{type:'array',items:{type:'string'}}}
    }}}}},
@@ -210,6 +214,10 @@ TOOLS.push(
    inputSchema:{type:'object',required:['from','reviews'],properties:{from:{type:'string'},reviews:{type:'array',items:{
      ...TOOLS.find(t=>t.name==='codot_submit_review').inputSchema,required:['task_id','revision','verdict']}}}}}
 );
+
+TOOLS.push({name:'codot_preview_batch',
+  description:'Preview a batch with no dispatch. Check project directories, output conflicts, eligible seats, independent reviewers and acceptance before committing.',
+  inputSchema:TOOLS.find(t=>t.name==='codot_create_batch').inputSchema});
 
 // Keep write receipts small without changing the default wire format or
 // adding transport fields to task payloads and deduplication keys.
@@ -324,6 +332,7 @@ async function callTool(config, name, args) {
   const endpoint=runtimeTools.find(([key])=>'codot_'+key===name);
   if(endpoint)return apiRequest(config,'POST','/api/'+endpoint[0],args);
   switch (name) {
+    case 'codot_preview_batch':return apiRequest(config,'POST','/api/preview_batch',{tasks:args.tasks});
     case 'codot_deepseek_status':
     case 'codot_deepseek_ask':
       return deepseek(name.slice('codot_deepseek_'.length),args,config,()=>apiRequest(config,'GET','/api/health'));

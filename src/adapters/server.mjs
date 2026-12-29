@@ -131,6 +131,9 @@ async function handleApi(req, res, url, pathname, config, service, sseClients) {
     return sendJson(res,200,service.insights(url.searchParams.get('project_id')));
   }
   const runtimeRoutes=new Map([
+    ['/api/preview_batch',b=>service.previewBatch(b.tasks)],
+    ['/api/pending_stops',b=>service.pendingStops(b.project_id)],
+    ['/api/confirm_stopped',b=>service.confirmStopped(b)],
     ['/api/connect',b=>service.connectProject(b)],
     ['/api/brief',b=>service.runtime.brief(b)],
     ['/api/checkpoint',b=>service.runtime.checkpoint(b)],
@@ -138,23 +141,15 @@ async function handleApi(req, res, url, pathname, config, service, sseClients) {
     ['/api/recover',b=>service.runtime.recover(b)],
     ['/api/evidence',b=>service.ledger.audit(b.project_id,b.file)],
     ['/api/reuse',b=>service.runtime.reuse(b)],
-    ['/api/detail',b=>{
-      const t=service.store.getTask(b.task_id);
-      if(!t)throw Error('Unknown task');
-      const recent=service.store.listMessages({taskId:t.task_id,limit:6});
-      // Reminders and reroutes must not evict this revision's full proof.
-      const pinned=service.store.db.prepare(`SELECT MAX(seq) seq FROM messages
-        WHERE task_id=? AND revision=? AND (type='RESULT' OR (type='REVIEW' AND sender!='commander'))
-        GROUP BY type ORDER BY seq DESC`).all(t.task_id,t.revision);
-      for(const {seq} of pinned)if(!recent.some(m=>m.seq===seq))recent.push(service.store.firstEvent(seq-1));
-      return {task:t,inputs:service.ledger.get(t.task_id,t.revision)?.manifest.inputs,
-        assignment:service.ledger.assigned(t.task_id,t.revision),recent};
-    }],
+    ['/api/detail',b=>service.taskDetail(b)],
   ]);
   if(req.method==='POST'&&runtimeRoutes.has(pathname)){
     const body=await readJsonBody(req);
     try{return sendJson(res,200,runtimeRoutes.get(pathname)(body))}
-    catch(e){return sendJson(res,400,{error:'INVALID_REQUEST',message:e.message})}
+    catch(e){
+      if(e instanceof CodotError)throw e;
+      return sendJson(res,400,{error:'INVALID_REQUEST',message:e.message});
+    }
   }
   if (pathname === '/api/state' && req.method === 'GET') {
     return sendJson(res, 200, {

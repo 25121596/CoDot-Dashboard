@@ -182,6 +182,7 @@ export class CodotService extends EventEmitter {
       const usage=this.getCodexUsage({force:false});
       return {...this.store.getWorkspace(),codot_enabled:this.store.isCodotEnabled(),latest_seq:this.store.getLatestSeq(),
         selected_project:projectId,projects:this.store.listProjects(),speed:this.store.speed(),
+        pending_stops:this.pendingStops(projectId),
         last_connect:JSON.parse(this.store.getMeta('last_connect','null')),
         charter,agents_md_status:detectPersonalCharterConflict(charter.agents_md_path),
         github_repo:getUpdateRepo(this.config),mcp_status:getCodexMcpStatus(this.config),spool_dir:this.config.spoolDir,
@@ -205,6 +206,7 @@ export class CodotService extends EventEmitter {
     }
     return {
       ...snap, speed:this.store.speed(), projects, selected_project: projectId, tasks, pool,
+      pending_stops:this.pendingStops(projectId),
       waiting_seats: [...this.waiters.keys()],
       presence:this.presence(),
       charter,

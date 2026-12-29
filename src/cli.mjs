@@ -49,6 +49,19 @@ async function main() {
       return runMcpStdio(config);
     case 'deepseek':
       return cliDeepSeek();
+    case 'preview': {
+      if (typeof flags.file!=='string') throw Error('Supply --file batch.json');
+      const batch=JSON.parse(fs.readFileSync(flags.file,'utf8').replace(/^\uFEFF/,''));
+      return console.log(JSON.stringify(await apiCall('POST','/api/preview_batch',
+        {tasks:Array.isArray(batch)?batch:batch.tasks}),null,2));
+    }
+    case 'pending-stops':
+      return console.log(JSON.stringify(await apiCall('POST','/api/pending_stops',{project_id:flags.project}),null,2));
+    case 'confirm-stopped':
+      return console.log(JSON.stringify(await apiCall('POST','/api/confirm_stopped',{
+        task_id:flags.task,revision:Number(flags.rev),seat:flags.seat,from:flags.from,
+        project_id:flags.project,stopped:flags.stopped===true||flags.stopped==='true',
+      }),null,2));
     case 'brief':
     case 'resume':
       return console.log(JSON.stringify(await apiCall('POST','/api/brief',{project_id:flags.project,
@@ -508,6 +521,9 @@ Usage:
   codot deepseek status --provider r1|dsh [--request-id ID]
   codot deepseek ask --provider r1 --model deepseek-r1:1.5b --stdin
   codot deepseek ask --provider dsh --request-id ID --text "..." --allow-remote [--timeout 0]
+  codot preview --file batch.json       Dry run without creating tasks
+  codot pending-stops [--project ID]    List unreleased writers
+  codot confirm-stopped --task ID --rev N --seat SEAT --from SEAT|commander --stopped
   codot brief [--project ID] [--after SEQ]  Decision queue or changes
   codot resume [--project ID]  Load checkpoint and current work
   codot standby --agent ID   Stream actionable NDJSON continuously; --after SEQ resumes
