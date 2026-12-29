@@ -1,2 +1,4 @@
 *.sh text eol=lf
 *.py text eol=lf
+src/cli.mjs text eol=lf
+*.desktop.in text eol=lf

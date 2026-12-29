@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
+umask 022
 cd "$(dirname "$0")/.."
 version=$(node -p 'require("./package.json").version')
 name="codot-v$version"
@@ -10,6 +11,7 @@ stage="$tmp/$name"
 pkg="$tmp/deb"
 mkdir -p "$out" "$stage" "$pkg"/{DEBIAN,usr/bin,usr/share/applications}
 cp -R src ui desktop codex-plugin scripts docs CHARTER.md README.md LICENSE package.json "$stage/"
+chmod -R u=rwX,go=rX "$stage"
 chmod +x "$stage/src/cli.mjs" "$stage/desktop/codot-tray.py" "$stage"/scripts/*.sh
 tar -czf "$out/$name-universal.tar.gz" -C "$tmp" "$name"
 
