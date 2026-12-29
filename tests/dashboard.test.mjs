@@ -322,10 +322,12 @@ test('classic pages are stable on ties and inserts, scoped, and omit full eviden
     const first=await (await api(base)).json();
     const cursor=first.history.next_cursor;
     assert.ok(cursor);
-    assert.equal((await api('state?view=classic&project_id=other&cursor='+cursor)).status,400);
-    assert.equal((await api(base+'&cursor=!invalid')).status,400);
-    assert.equal((await api('state?view=classic&limit=0')).status,400);
-    assert.equal((await api('state?view=classic&limit=101')).status,400);
+    for(const invalid of ['state?view=classic&project_id=other&cursor='+cursor,base+'&cursor=!invalid',
+      'state?view=classic&limit=0','state?view=classic&limit=101']){
+      const rejected=await api(invalid);
+      await rejected.arrayBuffer();
+      assert.equal(rejected.status,400);
+    }
     const old=await (await api('state?project_id=sample')).json();
     assert.equal(old.tasks.length,2001);
     const detail=await (await api('detail',{task_id:'active',project_id})).json();
@@ -347,7 +349,9 @@ test('classic pages are stable on ties and inserts, scoped, and omit full eviden
       next=next.history.next_cursor ? await (await api(base+'&cursor='+next.history.next_cursor)).json() : null;
     }
     assert.deepEqual(found,ids.reverse());
-  } finally { server.closeAllConnections();server.close(); }
+  } finally {
+    await new Promise(resolve=>{server.close(resolve);server.closeAllConnections()});
+  }
 });
 
 test('a dependency without tracked files still pins its parent revision',t=>{
@@ -436,7 +440,8 @@ async function dashboard(t,s,view){
     addEventListener(type,fn){listeners[type]=fn}});
   set('Option',class {constructor(label,value){this.textContent=label;this.value=value}});
   set('EventSource',class extends EventTarget {static OPEN=1;readyState=1});
-  set('setTimeout',()=>{}); // Only explicit retries advance the test.
+  // Keep Node's timers intact. The successful manual retry clears the UI
+  // timer, and outstanding HTTP cleanup still needs a real timer handle.
   const request=t.mock.method(globalThis,'fetch',async (url,{body})=>{
     const {pathname,searchParams}=new URL(url,'http://localhost');
     const {project_id,view,cursor}=Object.fromEntries(searchParams);
