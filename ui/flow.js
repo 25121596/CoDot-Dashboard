@@ -236,7 +236,12 @@ export function setupFlow({$,api,esc:e,labels,selectProject,refresh,toast}) {
         <div class="flow-sub">${n?e(action(n)+' · '+n.title):'无待办'}</div></button>`
       }).join('')}</div>
       <h2>全局席位 <small>在线 ${totals.online} · 可接单 ${totals.ready} · 等待接单 ${totals.waiting} · 已接单 ${totals.accepted}（有进度 ${totals.executing}） · 首验已认领 ${totals.claimed}</small></h2>
-      <div class="flow-seats">${info.seats.map(a=>`<article><strong>${e(a.id)}</strong>${pill(a.work_state||a.state)}<div class="flow-sub">${a.connected?'在线':a.state==='LOST'?'连接超时':'未确认在线'} · ${e(a.model)}<br>${e(a.task||'无当前任务')}</div></article>`).join('')}</div>
+      <div class="flow-seats">${info.seats.map(a=>{
+        const connection=a.connected?'在线':a.state==='LOST'?'连接超时':'未确认在线';
+        const status=a.work_state||a.state;
+        const prefix=(states[status]||'').includes(connection)?'':connection+' · ';
+        return `<article><strong>${e(a.id)}</strong>${pill(status)}<div class="flow-sub">${prefix}${e(a.model)}<br>${e(a.task||'无当前任务')}</div></article>`;
+      }).join('')}</div>
       <div class="flow-cols"><article><h2>${reviews.length?'其他任务':'当前队列'} <small>按决策与后继任务排序</small></h2>
       ${remaining.map(t=>`<div class="flow-item">${pill(t.status==='RUNNING'?action(t):t.status)} ${link(t.id,undefined,t.r)} <span>${e(t.reason||t.owner||t.project)}</span></div>`).join('')||empty(reviews.length?'当前仅有待验收任务':'当前无任务')}</article>
       <article><h2>恢复与交接</h2>${info.checkpoints.map(c=>`<p><b>${e(c.project)}</b> · #${c.seq} · ${e(fmt(c.updated))}</p>

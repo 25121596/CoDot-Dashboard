@@ -245,6 +245,16 @@ $('sync-retry').onclick = () => {
   refreshQuietly();
 };
 
+// Leave space for the task lanes on short displays. A manual choice lasts
+// across project changes and incoming updates.
+function showRoster(open) {
+  $('roster-grid').hidden=!open;
+  $('roster-toggle').textContent=open?'收起全局席位':'展开全局席位';
+  $('roster-toggle').setAttribute('aria-expanded',String(open));
+}
+$('roster-toggle').onclick=()=>showRoster($('roster-grid').hidden);
+if (globalThis.matchMedia?.('(max-height: 900px), (max-width: 1080px)')?.matches) showRoster(false);
+
 let expandedDone=false;
 const historyStorageKey='codot.hiddenDone.v1';
 let hiddenDone=new Set();
