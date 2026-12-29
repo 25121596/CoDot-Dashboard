@@ -225,3 +225,33 @@ scenario('local visual runner requires tracked files in an explicit folder and r
     await assert.rejects(()=>generate(p,job),/changed/);
   }finally{server.closeAllConnections();server.close()}
 });
+
+scenario('worker bounds oversized model responses and survives transient confirm_stopped errors',async({dir,s})=>{
+  const serverOversize=http.createServer((_req,res)=>res.end(JSON.stringify({model:'translator',choices:[{message:{content:'x'.repeat(2*1024*1024+64)},finish_reason:'stop'}]})));
+  const url=await listen(serverOversize);
+  try{
+    const p={protocol:'chat',max_tokens:30,endpoint:url+'/v1/chat/completions',model:'translator'};
+    await assert.rejects(()=>generate(p,{objective:'hi'}),/2 MiB/);
+  }finally{serverOversize.closeAllConnections();serverOversize.close();}
+  const seat='worker-2';
+  const profile=path.join(dir,'p.json');
+  const model='deepseek-r1:1.5b';
+  const okServer=http.createServer((req,res)=>{
+    if(req.url==='/api/chat'){s.cancelTask('B');res.end(JSON.stringify({model,message:{content:'done'}}));}
+    else res.end(JSON.stringify({models:[{name:model}]}));
+  });
+  const okUrl=await listen(okServer);
+  try{
+    fs.writeFileSync(profile,JSON.stringify({model,endpoint:okUrl+'/api/chat',protocol:'ollama',max_tokens:100}));
+    let stopAttempts=0;
+    const api=async(method,route,args)=>{
+      if(route==='/api/pulse')return s.runtime.pulse(args);
+      if(route==='/api/messages')return s.sendMessage(args,'runner');
+      if(route==='/api/confirm_stopped'){stopAttempts++;throw Error('transient 502');}
+      throw Error('Unexpected route '+route);
+    };
+    s.createTask(job('B',seat,{model,resource_locks:['gpu']}));
+    await runWorker(api,{agent:seat,profile,once:true});
+    assert.equal(stopAttempts,1);
+  }finally{okServer.closeAllConnections();okServer.close();}
+});

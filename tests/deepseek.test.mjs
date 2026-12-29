@@ -14,7 +14,7 @@ const config={dataDir:'isolated-test-install'};
 const request_id='test-review.r2';
 const dsh={provider:'dsh',request_id,allow_remote:true,text:'ping'};
 const r1={provider:'r1',model:'deepseek-r1:1.5b',text:'only the selected text'};
-const run=(args,enabled=true)=>deepseek('ask',args,config,async()=>({codot_enabled:enabled}));
+const run=(args,enabled=true,authorized=true)=>deepseek('ask',args,config,async()=>({codot_enabled:enabled,authorized}));
 const status=(args)=>deepseek('status',args,config);
 function env(t,key,value){
   const previous=process.env[key];
@@ -46,7 +46,7 @@ test('MCP recovers an asynchronous DSH answer after restart through data directo
   fs.mkdirSync(bridge,{recursive:true});
   let id;
   const {url,calls}=await listen(t,(body,req)=>{
-    if(req.url==='/api/health')return {ok:true,codot_enabled:true};
+    if(req.url==='/api/health')return {ok:true,authorized:req.headers.authorization==='Bearer synthetic-relay-token',codot_enabled:true};
     if(body.params.name==='dsh_send_message'){
       id=body.params.arguments.task_id;
       return frame(body.id,{ok:true,status:'running',task_id:id,delivered:true});
@@ -109,7 +109,7 @@ test('pausing while resolving a local tag prevents subsequent delivery',async t=
     return {models:[{name:r1.model}]};
   });
   env(t,'CODOT_R1_ENDPOINT',url+'/api/chat');
-  await assert.rejects(deepseek('ask',r1,config,()=>({codot_enabled:enabled})),/OFF/);
+  await assert.rejects(deepseek('ask',r1,config,()=>({codot_enabled:enabled,authorized:true})),/OFF/);
   assert.deepEqual(calls.map(c=>c.path),['/api/tags']);
 });
 
@@ -121,7 +121,7 @@ test('MCP cancellation during tag discovery stops the request and leaves the cha
   const server=http.createServer((req,res)=>{
     paths.push(req.url);
     if (req.url==='/api/tags')return arrived.resolve(res);
-    res.end(JSON.stringify({codot_enabled:true}));
+    res.end(JSON.stringify({authorized:true,codot_enabled:true}));
   });
   server.listen(0,'127.0.0.1');
   await once(server,'listening');
@@ -259,4 +259,13 @@ test('R1 chat-completions validates the returned ID, never forwards credentials 
   reply=null;
   await assert.rejects(run(job),/connection failed/);
   assert.equal(calls.length,5);
+});
+
+test('deepseek ask fails closed when /api/health does not confirm authorization',async t=>{
+  let reached=false;
+  const {url}=await listen(t,()=>{reached=true;return {models:[{name:r1.model}]};});
+  env(t,'CODOT_R1_ENDPOINT',url+'/api/chat');
+  await assert.rejects(deepseek('ask',r1,config,async()=>({ok:true,codot_enabled:true})),/UNAUTHORIZED/);
+  await assert.rejects(deepseek('ask',r1,config,async()=>({ok:true,authorized:false,codot_enabled:true})),/UNAUTHORIZED/);
+  assert.equal(reached,false);
 });

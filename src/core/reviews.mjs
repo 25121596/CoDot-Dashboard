@@ -81,7 +81,7 @@ export class ReviewDesk {
     const review=this.content(first);
     const final=row?.sender==='commander'?this.content(row):undefined;
     const manifest=this.service.ledger.get(t.task_id,t.revision)?.manifest;
-    const hasEvidence=[result.evidence,review.evidence,final?.evidence]
+    const hasEvidence=[result.evidence,review.verdict==='PASS'?review.evidence:'',final?.evidence]
       .some(v=>typeof v==='string'&&v.trim())||!!manifest?.outputs?.length;
     const packet={task_id:t.task_id,project_id:t.project_id,revision:t.revision,status:t.status,
       title:text(t.title,120),objective:text(t.objective),acceptance:list(t.acceptance),

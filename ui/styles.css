@@ -513,6 +513,7 @@ code {
 .dot.ASSIGNED { background: var(--purple); }
 .dot.REVIEWING, .dot.BUSY_OTHER { background: var(--amber); }
 .dot.BLOCKED { background: var(--red); }
+.dot.STOPPING { background: var(--amber); }
 .dot.IDLE { background: var(--green); opacity: 0.75; }
 .agent-activity {
   font-size: 11.5px;

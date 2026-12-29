@@ -34,9 +34,11 @@ export function pathsOverlap(left, right) {
   return normalizedOverlap(normalizeScopePath(left),normalizeScopePath(right));
 }
 
+const hasPattern = value => glob.test(value) || extended.test(value);
+
 export function normalizedOverlap(left, right) {
   if (left === right || left === '.' || right === '.' || left === '*' || right === '*') return true;
-  if (!glob.test(left) && !glob.test(right)) {
+  if (!hasPattern(left) && !hasPattern(right)) {
     return left.startsWith(right === '/' ? '/' : right+'/') || right.startsWith(left === '/' ? '/' : left+'/');
   }
   const a = left.split('/');
@@ -45,7 +47,7 @@ export function normalizedOverlap(left, right) {
     const x = a[i], y = b[i];
     if (x === '**' || y === '**') return true;
     if (x === y) continue;
-    if ((extended.test(x) && glob.test(left)) || (extended.test(y) && glob.test(right))) return true;
+    if (extended.test(x) || extended.test(y)) return true;
     if (!x || !y) return i === 1 && (left === '/' || right === '/');
     if (glob.test(x) && glob.test(y)) {
       // Two globs with incompatible literal prefixes or suffixes are disjoint.
@@ -94,7 +96,7 @@ export function writeScope(task, cache = new Map()) {
     const api = windows(root) ? path.win32 : path;
     for (const name of names) {
       const parts = name.split(/[\\/]/);
-      const pattern = glob.test(name) ? parts.findIndex(s => glob.test(s) || extended.test(s)) : -1;
+      const pattern = hasPattern(name) ? parts.findIndex(s => hasPattern(s)) : -1;
       const prefix = api.resolve(root, parts.slice(0,pattern < 0 ? parts.length : pattern).join(api.sep));
       const real = api === path ? physicalPrefix(prefix,cache) : prefix;
       const suffix = pattern < 0 ? '' : parts.slice(pattern).join(api.sep);

@@ -202,19 +202,19 @@ export class Pool {
     if (!reserved.changes) throw new CodotError('MESSAGE_ID_CONFLICT','Message ID reserved for an assignment. Use a different message_id.',409);
     const registered=this.store.projectRoot(m.project_id);
     if (registered && path.relative(registered,m.workspace_root))
-      throw new Error('Project workspace changed. Use a new task ID in the registered directory.');
+      throw new CodotError('WORKSPACE_MISMATCH','Project workspace changed. Use a new task ID in the registered directory.',409);
     if (old && (m.project_id !== old.project_id || path.relative(old.workspace_root,m.workspace_root))) {
-      throw new Error('Task ID belongs to another workspace');
+      throw new CodotError('WORKSPACE_MISMATCH','Task ID belongs to another workspace',409);
     }
-    if (old && m.revision <= old.revision) throw new Error('Revision must increase');
+    if (old && m.revision <= old.revision) throw new CodotError('STALE_REVISION','Revision must increase',409);
     if (old && active.has(old.status) && old.status !== 'REWORK') {
-      throw new Error('Cancel active assignment before changing revision');
+      throw new CodotError('TASK_ACTIVE','Cancel active assignment before changing revision',409);
     }
-    if (m.revision < 1 || !Number.isSafeInteger(m.revision)) throw new Error('Invalid revision');
-    if (m.to.includes('auto') && m.to.length > 1) throw new Error('Use either auto or explicit seats');
+    if (m.revision < 1 || !Number.isSafeInteger(m.revision)) throw new CodotError('INVALID_REVISION','Invalid revision');
+    if (m.to.includes('auto') && m.to.length > 1) throw new CodotError('INVALID_RECIPIENT','Use either auto or explicit seats');
     if (m.to.includes('auto')) m.to = [];
     const seatIds = this.store.listAgents().filter(a=>['worker','reviewer'].includes(a.role)).map(a=>a.id);
-    if (m.to.some((sid) => !seatIds.includes(sid))) throw new Error('Unknown execution seat');
+    if (m.to.some((sid) => !seatIds.includes(sid))) throw new CodotError('UNKNOWN_SEAT','Unknown execution seat');
     const previous = old ? this.store.participants(old) : [];
     if (Math.max(1,m.to.length) >= seatIds.length || !seatIds.some(id=>!previous.includes(id) &&
       (!m.to.includes(id) || p.pin_timeout_min > 0))) {
@@ -222,7 +222,7 @@ export class Pool {
     }
     if (m.to.length > 1) p.delivery_mode='all_assignees';
     if (p.preferred_seat && !seatIds.includes(String(p.preferred_seat).trim())) {
-      throw new Error('Unknown preferred seat');
+      throw new CodotError('UNKNOWN_SEAT','Unknown preferred seat');
     }
 
     if (p.integrates?.length) {
@@ -235,16 +235,16 @@ export class Pool {
         if (!t || t.project_id !== m.project_id || t.revision !== input.revision ||
             !['QUEUED','ASSIGNED','RUNNING','PENDING_REVIEW','PENDING_FINAL','DONE'].includes(t.status) ||
             (groups.has(t.task_id) && groups.get(t.task_id).build.task_id!==id))
-          throw new Error('Integration requires distinct current inputs in this project');
+          throw new CodotError('INVALID_BATCH','Integration requires distinct current inputs in this project');
         const declaration = this.store.writeDeclaration(t);
         const inputScope = writeScope(declaration,cache);
         if (scopesOverlap(inputScope,buildScope))
-          throw new Error('Use a separate integration output directory');
+          throw new CodotError('SCOPE_CONFLICT','Use a separate integration output directory',409);
         if (siblings.some(other=>scopesOverlap(other,inputScope)))
-          throw new Error('Integration inputs need disjoint outputs');
+          throw new CodotError('SCOPE_CONFLICT','Integration inputs need disjoint outputs',409);
         siblings.push(inputScope);
         if (declaration.resource_locks.some(l=>list(p.resource_locks).map(x=>x.toLowerCase()).includes(l)))
-          throw new Error('Shared build lock belongs on the integration job');
+          throw new CodotError('LOCK_CONFLICT','Shared build lock belongs on the integration job',409);
         return {task_id:t.task_id,revision:t.revision};
       });
     }

@@ -542,3 +542,45 @@ test('home renders a second review batch, graph retains cancelled nodes and perf
   assert.match(box.innerHTML,/未上报/);
   assert.match(box.innerHTML,/未采样/);
 });
+
+test('dependencyImpact keeps cross-project queued dependents and integrates edges; codexUsage guards non-dir, zero fallback and empty rate_limits',async t=>{
+  const {CodotStore}=await import('../src/core/store.mjs');
+  const {CodotService}=await import('../src/core/service.mjs');
+  const {dependencyImpact}=await import('../src/core/dashboard.mjs');
+  const {CodexUsageScanner}=await import('../src/core/codexUsage.mjs');
+  const {loadOrCreateConfig}=await import('../src/core/config.mjs');
+  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'codot-pr3-reg-'));
+  const wsA=path.join(dir,'a'), wsB=path.join(dir,'b');
+  fs.mkdirSync(wsA,{recursive:true}); fs.mkdirSync(wsB,{recursive:true});
+  const cfg=loadOrCreateConfig({dataDir:path.join(dir,'data'),workspaceRoot:wsA,projectId:'alpha',port:0});
+  const store=new CodotStore(cfg.dbPath,cfg);
+  const s=new CodotService(cfg,store,{codexUsageOptions:{sessionsDir:path.join(dir,'empty')}});
+  t.after(()=>{
+    s.stopBackgroundLoop();
+    store.close();
+    fs.rmSync(dir,{recursive:true,force:true,maxRetries:5,retryDelay:50});
+  });
+  s.setWorkspace({project_id:'beta',workspace_root:wsB,make_default:false});
+  s.createTask({project_id:'alpha',task_id:'a1',objective:'alpha base',assignees:['worker-2'],allowed_paths:['a']});
+  s.createTask({project_id:'beta',task_id:'b1',objective:'beta depends on alpha',assignees:['worker-3'],depends_on:['a1'],allowed_paths:['b']});
+  s.createBatch([
+    {project_id:'alpha',task_id:'i1',objective:'in1',assignees:['worker-4'],allowed_paths:['i1']},
+    {project_id:'alpha',task_id:'i2',objective:'in2',assignees:['worker-5'],allowed_paths:['i2']},
+    {project_id:'alpha',task_id:'build',objective:'merge',integrates:['i1','i2'],allowed_paths:['dist']},
+  ]);
+  const scoped=dependencyImpact(store,'alpha');
+  assert.deepEqual(scoped.waiting.get('a1'),['b1']);
+  assert.deepEqual(scoped.waiting.get('i1'),['build']);
+  const notDir=path.join(dir,'not-a-dir');
+  fs.writeFileSync(notDir,'file');
+  const bad=new CodexUsageScanner(cfg,{sessionsDir:notDir}).getSummary({force:true});
+  assert.equal(bad.available,false);
+  const sess=path.join(dir,'sessions');
+  fs.mkdirSync(sess,{recursive:true});
+  const ts=new Date().toISOString();
+  fs.writeFileSync(path.join(sess,'s.jsonl'),
+    JSON.stringify({timestamp:ts,type:'event_msg',payload:{type:'token_count',rate_limits:{},info:{total_token_usage:{input_tokens:0,output_tokens:0,total_tokens:0}}}})+'\n');
+  const sum=new CodexUsageScanner(cfg,{sessionsDir:sess}).getSummary({force:true});
+  assert.equal(sum.all_time.calls,0);
+  assert.equal(sum.rate_limits,null);
+});

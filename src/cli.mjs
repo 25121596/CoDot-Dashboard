@@ -35,7 +35,7 @@ async function main() {
     dataDir: flags['data-dir'],
     port: flags.port ? Number(flags.port) : undefined,
     workspaceRoot: flags.workspace,
-    projectId: command === 'assign' ? undefined : flags.project,
+    projectId: ['assign','review','report','confirm-stopped','pending-stops'].includes(command) ? undefined : flags.project,
   });
   switch (command) {
     case 'ui':
@@ -552,6 +552,8 @@ function parseFlags(argv) {
       if (['revision','request-seq','review-seq'].includes(key) &&
           (!/^\d+$/.test(value)||!Number.isSafeInteger(Number(value))||Number(value)<1))
         throw Error('Use a positive integer --'+key);
+      if (key === 'port' && (!/^\d+$/.test(value)||Number(value)<1||Number(value)>65535))
+        throw Error('Use an integer --port from 1 to 65535');
     }
     out[key] = value;
   }

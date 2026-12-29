@@ -334,7 +334,7 @@ export class CodotService extends EventEmitter {
               const current=this.store.getTask(stop.task_id);
               if(current?.revision===stop.revision&&!retiredStop(stop)&&!(stop.type==='REVIEW_RELEASE'&&current.reviewer_id===seat))break;
             }
-            if(!stop)return {paused:true,next_seq:cursor-1,...(limit>1?{matched:false,events}: {})};
+            if(!stop)return {paused:true,next_seq:events.at(-1)?.next_seq??(cursor-1),...(limit>1?{matched:events.length>0,events}: {})};
             this.pauseStops.set(seat,stop.seq);
             next=cursor-1;
             m=stop;
@@ -633,10 +633,12 @@ export class CodotService extends EventEmitter {
     }
 
     const current = this.store.getTask(envelope.task_id);
+    if (envelope.type==='REVIEW') envelope.payload.verdict=String(envelope.payload.verdict||'').trim().toUpperCase();
+    let prior = null;
     if(rawEnvelope.message_id!=null) {
       if(typeof rawEnvelope.message_id!=='string'||!rawEnvelope.message_id.trim())
         throw new CodotError('INVALID_MESSAGE_ID','Use a nonempty message_id.');
-      const prior=this.store.db.prepare('SELECT task_id,project_id,type,sender,revision,payload_json FROM messages WHERE message_id=?')
+      prior=this.store.db.prepare('SELECT seq,task_id,project_id,type,sender,revision,payload_json FROM messages WHERE message_id=?')
         .get(envelope.message_id);
       const previousPayload=prior && JSON.parse(prior.payload_json);
       // The service annotates cancellations after finding the affected seats.
@@ -647,7 +649,7 @@ export class CodotService extends EventEmitter {
       }
       if(prior && (prior.task_id!==envelope.task_id||prior.project_id!==envelope.project_id||
           prior.sender!==envelope.from||prior.type!==envelope.type||prior.revision!==envelope.revision||
-          !['ASSIGN','REVIEW'].includes(envelope.type) && !sameDecision(previousPayload,envelope.payload)))
+          envelope.type!=='ASSIGN' && !sameDecision(previousPayload,envelope.payload)))
         throw new CodotError('MESSAGE_ID_CONFLICT','This message_id belongs to another event.',409);
     }
     // Keep explicitly addressed clients, but don't rely on a worker knowing
@@ -665,6 +667,14 @@ export class CodotService extends EventEmitter {
       throw new CodotError('INVALID_RECIPIENT','Commander cannot execute.');
     if (envelope.type==='ASSIGN' && envelope.to.includes('relay'))
       throw new CodotError('INVALID_RECIPIENT','The relay cannot execute. Choose a worker or auto.');
+    // Allow exact retries of a commander REWORK decision with the original
+    // message_id after requeue bumped the task to revision + 1.
+    if (current && envelope.type==='REVIEW' && envelope.revision===current.revision-1 &&
+        envelope.from==='commander' && envelope.payload.verdict==='REWORK' &&
+        rawEnvelope.message_id!=null && prior?.type==='REVIEW') {
+      const message=this.store.firstEvent(prior.seq-1);
+      return {duplicate:true,task:current,message,reason:'DUPLICATE_MESSAGE_ID'};
+    }
     if (current && (envelope.revision < current.revision ||
         (envelope.type !== 'ASSIGN' && envelope.revision !== current.revision))) {
       throw new CodotError('STALE_REVISION','Check current task revision.',409);
@@ -674,17 +684,16 @@ export class CodotService extends EventEmitter {
       throw new CodotError('INVALID_EVIDENCE','Provide verification as text in evidence.');
     if (current && envelope.type==='REVIEW') {
       const p=envelope.payload;
-      p.verdict=String(p.verdict||'').trim().toUpperCase();
       const previous=this.reviews.last(current,'REVIEW');
-      const prior=this.reviews.content(previous);
+      const priorContent=this.reviews.content(previous);
       // Only an exact retry may succeed after the original decision changed
       // the task state. Never return a conflicting verdict as a success.
-      if (previous?.sender===envelope.from && sameDecision(prior,p)) {
+      if (previous?.sender===envelope.from && sameDecision(priorContent,p)) {
         const message=this.store.firstEvent(previous.seq-1);
         return {duplicate:true,task:current,message,
           reason:message.message_id===envelope.message_id?'DUPLICATE_MESSAGE_ID':'DUPLICATE_EVENT_KEY'};
       }
-      if (previous?.sender==='commander' && envelope.from==='commander' && prior.verdict==='ESCALATE') {
+      if (previous?.sender==='commander' && envelope.from==='commander' && priorContent.verdict==='ESCALATE') {
         if (p.verdict!=='REWORK' || p.review_seq==null || rawEnvelope.revision==null)
           throw new CodotError('ESCALATION_PENDING',
             `Resolve the escalation with REWORK, revision ${current.revision}, review_seq ${previous.seq}, or cancel the task.`,409);
@@ -941,11 +950,11 @@ export class CodotService extends EventEmitter {
     const members=new Set();
     // Explicit preparation and preflight tasks are independently assigned, never auto-approved.
     tasks=tasks.map(t=>({...t,integrates:t.integrates?[...t.integrates]:undefined}));
-    if(tasks.some(t=>t.prepare_for&&t.precheck_of))throw Error('Choose one stage per task');
+    if(tasks.some(t=>t.prepare_for&&t.precheck_of))throw new CodotError('INVALID_BATCH','Choose one stage per task');
     for (const t of tasks) {
       if (t.prepare_for) {
         const target=tasks.find(x=>x.task_id===t.prepare_for);
-        if(!target?.integrates?.length || t.task_id===target.task_id)throw Error('Unknown integration target');
+        if(!target?.integrates?.length || t.task_id===target.task_id)throw new CodotError('INVALID_BATCH','Unknown integration target');
         target.integrates.push(t.task_id);
         t.kind='prepare';
       }

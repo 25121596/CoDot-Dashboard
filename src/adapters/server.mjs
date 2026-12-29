@@ -71,12 +71,14 @@ export function createCodotServer(config, service) {
       }
 
       if (pathname === '/api/health' && req.method === 'GET') {
+        const authorized = !!(req.headers.authorization && isAuthorized(req,url,config.token));
         return sendJson(res, 200, {
           ok: true,
           service: 'codot-dashboard',
+          authorized,
           codot_enabled: service.store.isCodotEnabled(),
           latest_seq: service.store.getLatestSeq(),
-          ...(req.headers.authorization&&isAuthorized(req,url,config.token)?service.reviews.tray():{}),
+          ...(authorized?service.reviews.tray():{}),
         });
       }
 

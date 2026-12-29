@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
+import { CodotError } from './errors.mjs';
 
 const sha = bytes=>crypto.createHash('sha256').update(bytes).digest('hex');
 const key = obj=>sha(JSON.stringify(obj));
@@ -108,19 +109,20 @@ export class Ledger {
   }
   validate(p) {
     if (p.dependency_mode !== undefined && !['revision','order_only'].includes(p.dependency_mode))
-      throw Error('Expected dependency_mode revision or order_only');
+      throw new CodotError('INVALID_DEPENDENCY_MODE','Expected dependency_mode revision or order_only');
     if (p.require_evidence !== undefined && typeof p.require_evidence !== 'boolean')
-      throw Error('Expected a boolean require_evidence');
+      throw new CodotError('INVALID_EVIDENCE_POLICY','Expected a boolean require_evidence');
     for(const k of ['track_inputs','track_outputs']){
       if(p[k]!=null && (!Array.isArray(p[k])||p[k].length>64||p[k].some(x=>typeof x!=='string'||!x)))
-        throw Error('Expected up to 64 evidence paths');
+        throw new CodotError('INVALID_EVIDENCE_PATH','Expected up to 64 evidence paths');
       for(const name of p[k]||[])validateName(name);
-      if(new Set((p[k]||[]).map(normalize)).size!==(p[k]?.length||0))throw Error('Duplicate evidence path');
+      if(new Set((p[k]||[]).map(normalize)).size!==(p[k]?.length||0))
+        throw new CodotError('DUPLICATE_EVIDENCE_PATH','Duplicate evidence path');
     }
     if (p.cache_key!=null && (typeof p.cache_key!=='string'||!p.cache_key.trim()||p.cache_key.length>200))
-      throw Error('Use a nonempty cache key up to 200 characters');
+      throw new CodotError('INVALID_CACHE_KEY','Use a nonempty cache key up to 200 characters');
     if (p.cache_key && (!p.track_inputs?.length || !p.track_outputs?.length))
-      throw Error('Caching requires explicit track_inputs and track_outputs');
+      throw new CodotError('INVALID_CACHE_KEY','Caching requires explicit track_inputs and track_outputs');
   }
   // Snapshot only declared inputs. A hash always refers to the bytes at dispatch, not submission.
   begin(m) {

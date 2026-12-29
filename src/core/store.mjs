@@ -133,6 +133,8 @@ export class CodotStore {
       CREATE INDEX IF NOT EXISTS idx_tasks_project ON tasks (project_id, updated_at DESC, task_id DESC);
       CREATE INDEX IF NOT EXISTS idx_tasks_history ON tasks (updated_at DESC, task_id DESC)
         WHERE status IN ('DONE','CANCELLED');
+      CREATE INDEX IF NOT EXISTS idx_tasks_history_project ON tasks (project_id, updated_at DESC, task_id DESC)
+        WHERE status IN ('DONE','CANCELLED');
       CREATE INDEX IF NOT EXISTS idx_tasks_counts ON tasks (project_id,status,updated_at);
       CREATE INDEX IF NOT EXISTS idx_tasks_open ON tasks (updated_at DESC,task_id DESC)
         WHERE status NOT IN ('DONE','CANCELLED');

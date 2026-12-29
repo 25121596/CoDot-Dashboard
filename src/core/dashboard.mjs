@@ -50,13 +50,14 @@ export function dependencyImpact(store, project) {
     if (!map.has(key)) map.set(key, []);
     map.get(key).push(value);
   };
-  const jobs = store.db.prepare(`SELECT t.task_id,
+  // Inspect queued dependents across all projects so cross-project blockers
+  // keep consistent waiting counts and priority reasons across views.
+  const jobs = store.db.prepare(`SELECT t.task_id,t.project_id,
       json_extract(p.request,'$.payload.depends_on') deps,
       json_extract(p.request,'$.payload.integrates') inputs,
       json_extract(p.request,'$.payload.precheck_of') precheck
     FROM tasks t JOIN pool_jobs p ON p.task_id=t.task_id AND p.revision=t.revision
-    WHERE t.status='QUEUED' AND (? IS NULL OR t.project_id=?) ORDER BY t.task_id`)
-    .all(project || null, project || null);
+    WHERE t.status='QUEUED' ORDER BY t.task_id`).all();
   const parents = new Map();
   const lookup = store.db.prepare('SELECT project_id,task_id,status,revision FROM tasks WHERE task_id=?');
   const get = id => {
@@ -64,20 +65,31 @@ export function dependencyImpact(store, project) {
     return parents.get(id);
   };
   const delivered = t => ['PENDING_REVIEW','PENDING_FINAL','DONE'].includes(t?.status);
+  const inProject = job => !project || job.project_id === project;
   for (const job of jobs) {
     const missing = [];
+    let inputsReady = true;
     for (const id of new Set(JSON.parse(job.deps || '[]'))) {
       const parent = get(id);
       append(waiting,id,job.task_id);
       if (parent?.status !== 'DONE') missing.push(id);
-      if (parent?.status === 'CANCELLED') append(cancelled,job.task_id,parent);
+      if (parent?.status === 'CANCELLED' && inProject(job)) append(cancelled,job.task_id,parent);
     }
-    if (missing.length !== 1 || !get(missing[0]) || get(missing[0]).status === 'CANCELLED') continue;
-    if (job.precheck && !delivered(get(job.precheck))) continue;
-    if (!JSON.parse(job.inputs || '[]').every(input => {
-      const t = get(input.task_id);
-      return delivered(t) && t.revision === input.revision;
-    })) continue;
+    for (const input of JSON.parse(job.inputs || '[]')) {
+      const id = input?.task_id;
+      if (!id) continue;
+      const parent = get(id);
+      append(waiting,id,job.task_id);
+      if (!delivered(parent) || parent.revision !== input.revision) inputsReady = false;
+      if (parent?.status === 'CANCELLED' && inProject(job)) append(cancelled,job.task_id,parent);
+    }
+    if (job.precheck) {
+      const parent = get(job.precheck);
+      append(waiting,job.precheck,job.task_id);
+      if (!delivered(parent)) inputsReady = false;
+      if (parent?.status === 'CANCELLED' && inProject(job)) append(cancelled,job.task_id,parent);
+    }
+    if (missing.length !== 1 || !inputsReady || !get(missing[0]) || get(missing[0]).status === 'CANCELLED') continue;
     append(ready,missing[0],job.task_id);
   }
   return {waiting,ready,cancelled};

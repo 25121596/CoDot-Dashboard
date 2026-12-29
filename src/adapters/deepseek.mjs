@@ -69,7 +69,9 @@ export async function deepseek(action,args,config,health) {
   if(args.provider==='r1' && args.request_id!==undefined)throw Error('request_id is only available for DSH');
   const checkEnabled=async()=>{
     config.signal?.throwIfAborted();
-    if((await health())?.codot_enabled!==true)throw Error('CoDot is OFF. No message sent.');
+    const state = await health();
+    if(state?.authorized!==true)throw Error('UNAUTHORIZED: valid local CoDot token required.');
+    if(state?.codot_enabled!==true)throw Error('CoDot is OFF. No message sent.');
     config.signal?.throwIfAborted();
   };
   if(action==='ask'){

@@ -543,3 +543,23 @@ test('a cancelled ordinary dependency takes priority over waiting and is reevalu
   }
   assert.equal(s.store.getTask('C').status,'ASSIGNED');
 });
+
+test('extended globs without wildcards conflict, paused standby keeps stop notices, and validation throws CodotError',async t=>{
+  const {s,send}=fixture(t);
+  const {pathsOverlap}=await import('../src/core/writes.mjs');
+  assert.equal(pathsOverlap('src/{a,b}.mjs','src/a.mjs'),true);
+  assert.equal(pathsOverlap('out/frame-[12].png','out/frame-1.png'),true);
+  assert.equal(pathsOverlap('src/{a,b}.mjs','src/c.mjs'),true);
+  assert.throws(()=>s.createTask(job('bad-dep','worker-2',{dependency_mode:'bogus'})),e=>e.code==='INVALID_DEPENDENCY_MODE' && e.status===400);
+  s.createTask(job('pause-stop','worker-2',{allowed_paths:['p']}));
+  send('pause-stop','worker-2','ACK');
+  s.cancelTask('pause-stop');
+  s.confirmStopped({task_id:'pause-stop',revision:1,seat:'worker-2',from:'worker-2',stopped:true});
+  s.createTask(job('pause-open','worker-3',{allowed_paths:['q']}));
+  send('pause-open','worker-3','RESULT');
+  s.setCodotEnabled(false);
+  const res=await s.standby('commander',0,50,undefined,10);
+  assert.equal(res.paused,true);
+  assert.equal(res.matched,true);
+  assert.ok(res.events.some(e=>e.type==='STOPPED'));
+});

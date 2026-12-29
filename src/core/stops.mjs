@@ -65,11 +65,26 @@ export class StopHolds {
     const row = this.db.prepare(`SELECT confirmed_seq FROM stop_holds
       WHERE task_id=? AND revision=? AND seat=?`).get(task_id,revision,seat);
     if (!row) return null;
+    let id = message_id;
+    if (id != null) {
+      if (typeof id !== 'string' || !id.trim())
+        throw new CodotError('INVALID_MESSAGE_ID','Use a nonempty message_id.');
+      id = id.trim();
+    }
     if (row.confirmed_seq) {
+      if (id != null) {
+        const reserved = this.db.prepare('SELECT 1 FROM assignment_requests WHERE message_id=?').get(id);
+        const prior = this.db.prepare('SELECT seq,task_id,project_id,type,sender,revision,payload_json FROM messages WHERE message_id=?').get(id);
+        const priorPayload = prior && JSON.parse(prior.payload_json);
+        if (reserved || (prior && (prior.seq !== row.confirmed_seq || prior.task_id !== task_id ||
+            prior.project_id !== project_id || prior.revision !== revision || prior.type !== 'STOPPED' ||
+            prior.sender !== from || priorPayload?.seat !== seat)))
+          throw new CodotError('MESSAGE_ID_CONFLICT','This message_id belongs to another event.',409);
+      }
       return {duplicate:true,message:this.store.firstEvent(row.confirmed_seq - 1),task};
     }
     const receipt = this.store.insertMessage({
-      message_id,task_id,revision,project_id,workspace_root,type:'STOPPED',from,to:['commander','relay'],
+      message_id:id,task_id,revision,project_id,workspace_root,type:'STOPPED',from,to:['commander','relay'],
       payload:{seat,stopped:true,summary:seat+' 已确认停止写入。'},
     },source);
     if (receipt.duplicate) throw new CodotError('DUPLICATE_MESSAGE_ID','Stop receipt message ID already used.',409);

@@ -367,3 +367,32 @@ test('message IDs cannot alias another receipt, task objective or unregistered p
   assert.throws(()=>service.sendMessage({...report,task_id:'second',from:'worker-4'}),{code:'MESSAGE_ID_CONFLICT'});
   assert.equal(store.getTask('second').status,'ASSIGNED');
 });
+
+test('ESCALATE review text does not satisfy require_evidence and REWORK retry with message_id stays idempotent',t=>{
+  const {service,store,create,send,first,final}=fixture(t);
+  create('strict-esc',{require_evidence:true});
+  send('strict-esc',{evidence:''});
+  const esc=first('strict-esc',{verdict:'ESCALATE',evidence:'cannot verify — missing logs'});
+  assert.equal(service.reviews.packet(store.getTask('strict-esc')).missing_evidence,true);
+  assert.throws(()=>final('strict-esc',{verdict:'PASS',review_seq:esc.message.seq}),{code:'EVIDENCE_REQUIRED'});
+  const rework={revision:1,verdict:'REWORK',message_id:'rework-once-1',review_seq:esc.message.seq,notes:'add proof'};
+  const applied=final('strict-esc',rework);
+  assert.equal(applied.task.revision,2);
+  const retried=final('strict-esc',rework);
+  assert.equal(retried.duplicate,true);
+  assert.equal(retried.reason,'DUPLICATE_MESSAGE_ID');
+  assert.throws(()=>final('strict-esc',{...rework,message_id:'rework-other'}),{code:'STALE_REVISION'});
+  assert.throws(()=>final('strict-esc',{...rework,notes:'changed'}),{code:'MESSAGE_ID_CONFLICT'});
+});
+
+test('already-confirmed stop hold still rejects empty or conflicting message_id',t=>{
+  const {service,store,create}=fixture(t);
+  create('hold-id',{assignees:['worker-2'],allowed_paths:['out']});
+  service.sendMessage({task_id:'hold-id',revision:1,type:'ACK',from:'worker-2',to:['commander'],payload:{}});
+  service.cancelTask('hold-id');
+  const first=service.confirmStopped({task_id:'hold-id',revision:1,seat:'worker-2',from:'worker-2',stopped:true,message_id:'stop-1'});
+  assert.equal(first.duplicate,false);
+  assert.equal(service.confirmStopped({task_id:'hold-id',revision:1,seat:'worker-2',from:'worker-2',stopped:true,message_id:'stop-1'}).duplicate,true);
+  assert.throws(()=>service.confirmStopped({task_id:'hold-id',revision:1,seat:'worker-2',from:'worker-2',stopped:true,message_id:'   '}),{code:'INVALID_MESSAGE_ID'});
+  assert.throws(()=>service.confirmStopped({task_id:'hold-id',revision:1,seat:'worker-2',from:'worker-2',stopped:true,message_id:store.listMessages({type:'ACK'})[0].message_id}),{code:'MESSAGE_ID_CONFLICT'});
+});

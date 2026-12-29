@@ -26,6 +26,28 @@ export function readProfile(file) {
   return {...p,remote};
 }
 
+const MAX_MODEL_JSON_BYTES = 2 * 1024 * 1024;
+async function readBoundedJson(res) {
+  if (!res.ok) {
+    await res.body?.cancel?.().catch(() => {});
+    throw Error('Model HTTP ' + res.status);
+  }
+  if (!res.body) throw Error('Invalid model response');
+  const chunks = [];
+  let size = 0;
+  for await (const chunk of res.body) {
+    size += chunk.length;
+    if (size > MAX_MODEL_JSON_BYTES) {
+      await res.body.cancel?.().catch(() => {});
+      throw Error('Model response exceeded 2 MiB limit');
+    }
+    chunks.push(chunk);
+  }
+  const parsed = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw Error('Invalid model response');
+  return parsed;
+}
+
 export async function generate(p,job,signal,beforeSend) {
   if(p.remote && job.allow_remote!==true)throw Error('Remote processing was not authorized');
   if(job.effort && job.effort!==p.effort)throw Error('Incompatible reasoning setting');
@@ -34,7 +56,8 @@ export async function generate(p,job,signal,beforeSend) {
   // hosted models, so verify the R1 tag before including the objective.
   if(r1 && p.protocol==='ollama' && !p.remote) {
     const tags=await fetch(new URL('/api/tags',p.endpoint),{redirect:'error',signal});
-    const models=tags.ok?(await tags.json()).models:[];
+    const listing=tags.ok?await readBoundedJson(tags):(await tags.body?.cancel?.().catch(()=>{}),null);
+    const models=listing?.models;
     if(!Array.isArray(models)||!models.some(m=>m?.name===p.model&&!m.remote_host&&!m.remote_model))
       throw Error('Exact local R1 tag unavailable');
   }
@@ -65,8 +88,7 @@ export async function generate(p,job,signal,beforeSend) {
   if(beforeSend)await beforeSend();
   signal?.throwIfAborted();
   const res=await fetch(p.endpoint,{method:'POST',redirect:'error',headers,body:JSON.stringify(body),signal});
-  if(!res.ok)throw Error('Model HTTP '+res.status);
-  const r=await res.json();
+  const r=await readBoundedJson(res);
   if((r1||r.model) && r.model!==p.model)throw Error('Unexpected response model');
   const choice=r.choices?.[0];
   if(r.done_reason==='length'||choice?.finish_reason==='length')throw Error('Generation reached token limit');
@@ -119,11 +141,15 @@ export async function runWorker(api,flags) {
       }
       const controller=new AbortController();
       let updating,stop;
-      const check=()=>updating??=pulse().then(a=>{
-        stop=a.pending_stops?.find(h=>h.seat===seat&&h.task_id===j.id&&h.revision===j.revision);
-        if(!a.enabled||a.job?.id!==j.id||a.job?.revision!==j.revision||a.job.status!=='RUNNING')controller.abort();
-      }).catch(()=>controller.abort()).finally(()=>{updating=null});
-      const timer=setInterval(check,5000);
+      const check=async(fresh=false)=>{
+        if(fresh && updating)await updating;
+        if(!updating)updating=pulse().then(a=>{
+          stop=a.pending_stops?.find(h=>h.seat===seat&&h.task_id===j.id&&h.revision===j.revision);
+          if(!a.enabled||a.job?.id!==j.id||a.job?.revision!==j.revision||a.job.status!=='RUNNING')controller.abort();
+        }).catch(()=>controller.abort()).finally(()=>{updating=null});
+        return updating;
+      };
+      const timer=setInterval(()=>check(false),5000);
       try {
         const requested=Object.hasOwn(p.images_by_task||{},j.id)?p.images_by_task[j.id]:null;
         if(requested){
@@ -138,19 +164,22 @@ export async function runWorker(api,flags) {
             return x;
           });
         }
-        const payload=await generate(p,j,AbortSignal.any([controller.signal,AbortSignal.timeout(300000)]),check);
-        await check();
+        const payload=await generate(p,j,AbortSignal.any([controller.signal,AbortSignal.timeout(300000)]),()=>check(true));
+        await check(true);
         if(!controller.signal.aborted)await report('RESULT',payload);
       } catch(err) {
-        await check();
+        await check(true);
         if(!controller.signal.aborted)await report('BLOCKED',{risks:String(err.message).slice(0,200),block_kind:'ERROR'});
       } finally {
         clearInterval(timer);
         if(updating)await updating;
         // Only this invocation knows that its request has settled and that
         // it can no longer publish a result. Never release another run.
-        if(stop)await api('POST','/api/confirm_stopped',{task_id:j.id,revision:j.revision,
-          project_id:stop.project_id,seat,from:seat,stopped:true});
+        if(stop){
+          await api('POST','/api/confirm_stopped',{task_id:j.id,revision:j.revision,
+            project_id:stop.project_id,seat,from:seat,stopped:true})
+            .catch(err=>console.error(`[codot-worker] confirm_stopped failed for ${j.id} r${j.revision}: ${err?.message||err}`));
+        }
       }
       if(flags.once)return;
     }

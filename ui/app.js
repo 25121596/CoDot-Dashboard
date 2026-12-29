@@ -31,6 +31,7 @@ let state = null;
 let projectFilter = sessionStorage.getItem('codot_project') || '';
 let historyCursors = [null];
 let loading = null;
+let paging = false;
 let reconnectTimer = 0;
 let reconnectDelay = 1000;
 const updates = createRefreshQueue(() => {
@@ -279,13 +280,17 @@ $('history-clear').onclick=()=>{
   }
 };
 $('history-restore').onclick=()=>{state.tasks.forEach(t=>hiddenDone.delete(doneKey(t)));saveHistory();};
-$('history-next').onclick=()=>{
-  if(!state.history?.next_cursor || loading)return;
-  refreshQuietly([...historyCursors,state.history.next_cursor]);
+$('history-next').onclick=async()=>{
+  if(!state.history?.next_cursor || paging)return;
+  paging=true;
+  try{await refreshQuietly([...historyCursors,state.history.next_cursor]);}
+  finally{paging=false;}
 };
-$('history-prev').onclick=()=>{
-  if(historyCursors.length<2 || loading)return;
-  refreshQuietly(historyCursors.slice(0,-1));
+$('history-prev').onclick=async()=>{
+  if(historyCursors.length<2 || paging)return;
+  paging=true;
+  try{await refreshQuietly(historyCursors.slice(0,-1));}
+  finally{paging=false;}
 };
 
 function render() {
@@ -432,9 +437,11 @@ function render() {
       else if (isBlocked) cls.push('is-blocked');
       else if (isActive) cls.push('is-active');
 
-      const statusText = !enabled && !isOther
-        ? '已暂停'
-        : (workLabels[presence?.work_state] || STATUS_LABELS[a.status] || a.status);
+      const statusText = a.status === 'STOPPING'
+        ? STATUS_LABELS.STOPPING
+        : (!enabled && !isOther
+          ? '已暂停'
+          : (workLabels[presence?.work_state] || STATUS_LABELS[a.status] || a.status));
 
       let activityText = a.activity_label || '';
       if (presence?.work_state === 'ACKNOWLEDGED') activityText='已接单，等待首次进度';

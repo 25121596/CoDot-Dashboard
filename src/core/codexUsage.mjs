@@ -92,8 +92,16 @@ export class CodexUsageScanner {
       return this.lastSummary;
     }
 
-    const exists = fs.existsSync(this.sessionsDir);
-    if (!exists) {
+    let rootReadable = false;
+    try {
+      if (fs.statSync(this.sessionsDir).isDirectory()) {
+        fs.readdirSync(this.sessionsDir);
+        rootReadable = true;
+      }
+    } catch {
+      rootReadable = false;
+    }
+    if (!rootReadable) {
       this.lastSummary = {
         available: false,
         sessions_dir: this.sessionsDir,
@@ -152,7 +160,16 @@ export class CodexUsageScanner {
             seenResponses: [],
           };
 
-      const parsed = scanFileIncremental(fileInfo.path, startOffset, fileInfo.size, entry);
+      let parsed;
+      try {
+        parsed = scanFileIncremental(fileInfo.path, startOffset, fileInfo.size, entry);
+      } catch (err) {
+        if (err?.code === 'ENOENT') {
+          this.fileCache.delete(fileInfo.path);
+          dirty = true;
+        }
+        continue;
+      }
       entry.size = fileInfo.size;
       entry.mtimeMs = fileInfo.mtimeMs;
       entry.offset = parsed.nextOffset;
@@ -404,9 +421,14 @@ function processLine(lineBuf, entry, seenSet) {
   if (obj.type === 'event_msg' && obj.payload?.type === 'token_count') {
     const info = obj.payload.info;
     if (obj.payload.rate_limits && Number.isFinite(tsMs) && tsMs >= (entry.latestRateTs || 0)) {
-      entry.latestRateLimits = sanitizeRateLimits(obj.payload.rate_limits);
-      entry.latestRateTs = tsMs;
-      entry.latestContextWindow = info?.model_context_window || entry.latestContextWindow;
+      const sanitized = sanitizeRateLimits(obj.payload.rate_limits);
+      if (sanitized.primary || sanitized.secondary) {
+        entry.latestRateLimits = sanitized;
+        entry.latestRateTs = tsMs;
+      }
+    }
+    if (Number.isSafeInteger(info?.model_context_window) && info.model_context_window > 0) {
+      entry.latestContextWindow = info.model_context_window;
     }
 
     // Fallback delta tracking for older sessions that lack token_usage_record.
@@ -415,7 +437,7 @@ function processLine(lineBuf, entry, seenSet) {
       const prev = entry.lastFallbackCum || emptyTotals();
       const delta = {calls:1};
       for (const key of Object.keys(cum)) delta[key] = Math.max(0,cum[key]-(prev[key]||0));
-      if (delta.total_tokens > 0 || !entry.lastFallbackCum) {
+      if (delta.total_tokens > 0) {
         addTotals(entry.fallbackTotals, delta);
         if (!entry.fallbackDays[dayKey]) entry.fallbackDays[dayKey] = emptyTotals();
         addTotals(entry.fallbackDays[dayKey], delta);
