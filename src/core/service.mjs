@@ -22,14 +22,9 @@ import { getUpdateRepo } from './updater.mjs';
 import { CodexUsageScanner } from './codexUsage.mjs';
 import { getCodexMcpStatus, installCodexMcp } from './mcpSetup.mjs';
 import { MESSAGE_TYPES } from './store.mjs';
+import { CodotError } from './errors.mjs';
 
-export class CodotError extends Error {
-  constructor(code, message, status = 400) {
-    super(message);
-    this.code = code;
-    this.status = status;
-  }
-}
+export { CodotError };
 
 export class CodotService extends EventEmitter {
   constructor(config, store, options = {}) {
@@ -213,7 +208,7 @@ export class CodotService extends EventEmitter {
       block_kind: classifyBlockKind(t),
     }));
     const pool = this.pool.snapshot(snap.tasks);
-    const pendingStops=this.pendingStops?.(projectId) || [];
+    const pendingStops=projectId?snap.pending_stops.filter(h=>h.project_id===projectId):snap.pending_stops;
     if (projectId) {
       const ids = new Set(tasks.map(t => t.task_id));
       for (const stop of pendingStops) ids.add(stop.task_id);
@@ -275,8 +270,8 @@ export class CodotService extends EventEmitter {
     if (!this.store.listAgents().some(a => a.id === seat)) throw new CodotError('UNKNOWN_SEAT','Unknown seat');
     const commander = seat === 'commander';
     if(claimReview&&commander)throw new CodotError('INVALID_CLAIM','Only a reviewer can claim first review.');
-    const types = commander ? ['RESULT','REVIEW','BLOCKED','ACK_TIMEOUT','CANCEL','FINAL_REMINDER'] :
-      ['ASSIGN','REVIEW_REQUEST','REVIEW_RELEASE','CANCEL','TASK_CLOSED','WAKE','REVIEW_NUDGE','REVIEW_PREVIEW'];
+    const types = commander ? ['RESULT','REVIEW','BLOCKED','ACK_TIMEOUT','CANCEL','STOPPED','STOP_TIMEOUT','FINAL_REMINDER'] :
+      ['ASSIGN','REVIEW_REQUEST','REVIEW_RELEASE','CANCEL','STOP_REQUEST','TASK_CLOSED','WAKE','REVIEW_NUDGE','REVIEW_PREVIEW'];
     const limit=Number(maxEvents);
     if(!Number.isInteger(limit)||limit<1||limit>24||(!commander&&limit>1))
       throw new CodotError('INVALID_LIMIT','Only the commander can request 2–24 events.');
@@ -285,7 +280,9 @@ export class CodotService extends EventEmitter {
     if(!Number.isSafeInteger(cursor)||cursor<0||cursor>this.store.getLatestSeq())
       throw new CodotError('INVALID_CURSOR','Invalid standby cursor');
     const page=()=>({matched:events.length>0,events,next_seq:events.at(-1)?.next_seq??cursor});
-    const closeTypes=new Set(['CANCEL','TASK_CLOSED','REVIEW_RELEASE']);
+    const closeTypes=new Set(['CANCEL','TASK_CLOSED','REVIEW_RELEASE','STOP_REQUEST','STOPPED','STOP_TIMEOUT']);
+    const retiredStop = m => ['STOP_REQUEST','STOP_TIMEOUT'].includes(m.type) &&
+      !this.pendingStops(m.project_id).some(h=>h.task_id===m.task_id && h.revision===m.revision && h.seat===m.payload.seat);
     const end = Date.now() + Math.min(120000,Math.max(500,Number(timeoutMs)||45000));
     this.waiters.set(seat,(this.waiters.get(seat)||0)+1);
     try {
@@ -312,6 +309,7 @@ export class CodotService extends EventEmitter {
         // same turn that woke a waiter. The event's task snapshot can be stale.
         const t=this.store.getTask(m.task_id);
         if(!t || t.revision!==m.revision)continue;
+        if(retiredStop(m))continue;
         if(m.type==='REVIEW_RELEASE'&&t.reviewer_id===seat)continue;
         if(['REVIEW_PREVIEW','REVIEW_NUDGE','FINAL_REMINDER'].includes(m.type)&&!this.reviews.validNotice(m,t))continue;
         let next=cursor;
@@ -330,11 +328,11 @@ export class CodotService extends EventEmitter {
             // Deliver stop notices out of order while the work cursor stays
             // immediately before the first paused instruction.
             let scan=Math.max(cursor,this.pauseStops.get(seat)||0),stop;
-            const urgent=commander?new Set(['CANCEL']):closeTypes;
+            const urgent=commander?new Set(['CANCEL','STOPPED','STOP_TIMEOUT']):closeTypes;
             while((stop=this.store.firstEvent(scan,null,urgent,seat))){
               scan=stop.seq;
               const current=this.store.getTask(stop.task_id);
-              if(current?.revision===stop.revision&&!(stop.type==='REVIEW_RELEASE'&&current.reviewer_id===seat))break;
+              if(current?.revision===stop.revision&&!retiredStop(stop)&&!(stop.type==='REVIEW_RELEASE'&&current.reviewer_id===seat))break;
             }
             if(!stop)return {paused:true,next_seq:cursor-1,...(limit>1?{matched:false,events}: {})};
             this.pauseStops.set(seat,stop.seq);
@@ -347,6 +345,14 @@ export class CodotService extends EventEmitter {
           ...(next===cursor?{}:{notification_seq:m.seq}),bundle:m.payload.bundle,from:m.from,seat:m.payload.seat || seat,
           status:task.status,reviewer:task.reviewer_id,verdict:m.payload.verdict,
           summary:String(m.payload.summary||m.payload.title||m.payload.notes||m.payload.reason||m.payload.evidence||'').slice(0,220)};
+        if(m.type==='ASSIGN' && m.payload.delivery_mode==='all_assignees') {
+          event.delivery_mode = m.payload.delivery_mode;
+          event.assignees = task.assignees;
+        }
+        if(m.type==='CANCEL'||m.type==='STOP_REQUEST') {
+          event.stop_required = this.pendingStops(m.project_id).filter(h=>h.task_id===m.task_id && h.revision===m.revision)
+            .map(h=>h.seat);
+        }
         if(m.type==='REVIEW_PREVIEW'){
           event.read_only=true;
           event.inputs=m.payload.inputs;
@@ -375,6 +381,13 @@ export class CodotService extends EventEmitter {
 
   checkReceipts(now = Date.now()) {
     if (!this.store.isCodotEnabled()) return;
+    for (const hold of this.pendingStops()) {
+      if (now - Date.parse(hold.requested_at) >= 180000) {
+        this.notify(this.store.getTask(hold.task_id),'STOP_TIMEOUT',['commander'],{
+          seat:hold.seat,summary:hold.seat+' 尚未确认停写。请核实已停止后再释放占用。'
+        },hold.seat);
+      }
+    }
     const rows = this.store.db.prepare(`SELECT m.task_id,m.seq,m.timestamp,j.value AS seat
       FROM tasks t JOIN messages m ON m.task_id=t.task_id AND m.revision=t.revision
       JOIN json_each(m.recipients_json) j
@@ -489,7 +502,7 @@ export class CodotService extends EventEmitter {
     if (!path.isAbsolute(root) || !fs.statSync(root,{throwIfNoEntry:false})?.isDirectory())
       throw new CodotError('INVALID_WORKSPACE','Choose an existing absolute project directory.');
     const ws = {project_id:id, workspace_root:path.resolve(root)};
-    if (known?.active && path.relative(known.workspace_root, ws.workspace_root))
+    if (known && (known.active || this.pendingStops(id).length) && path.relative(known.workspace_root, ws.workspace_root))
       throw new CodotError('PROJECT_BUSY','Finish open tasks before changing the project directory.',409);
     if (!make_default && this.store.getWorkspace().project_id !== id) {
       this.store.setMeta('project:' + id, JSON.stringify(ws));
@@ -574,6 +587,13 @@ export class CodotService extends EventEmitter {
     if (rawEnvelope?.type === 'ASSIGN' && (!rawEnvelope.to || (Array.isArray(rawEnvelope.to) && !rawEnvelope.to.length)))
       rawEnvelope = {...rawEnvelope,to:['auto']};
     const envelope = this.normalizeAndValidateEnvelope(rawEnvelope);
+    if (envelope.type === 'STOPPED') {
+      return this.confirmStopped({
+        task_id:envelope.task_id,project_id:envelope.project_id,revision:rawEnvelope.revision,
+        seat:envelope.payload.seat ?? envelope.from,from:envelope.from,
+        stopped:envelope.payload.stopped,message_id:envelope.message_id,
+      },source);
+    }
 
     if (envelope.type === 'ASSIGN' && source === 'ui') {
       throw new CodotError(
@@ -592,7 +612,8 @@ export class CodotService extends EventEmitter {
       );
     }
 
-    if (envelope.type !== 'CANCEL' && !this.store.isCodotEnabled()) {
+    if (envelope.type !== 'CANCEL' && !this.store.isCodotEnabled() &&
+        !(this.collecting==='preview' && envelope.type==='ASSIGN')) {
       throw new CodotError(
         'CODOT_DISABLED',
         'CoDot mode is currently OFF. Only cancellation and reads are available for tasks.',
@@ -623,6 +644,11 @@ export class CodotService extends EventEmitter {
     // which reviewer will eventually claim this result.
     if (['RESULT','BLOCKED'].includes(envelope.type) && !envelope.to.includes('commander'))
       envelope.to.push('commander');
+    if (current && envelope.type==='ASSIGN' && this.store.stops.has(current.task_id))
+      throw new CodotError('STOP_PENDING','请先核实并确认原执行席已停写。',409);
+    if (current?.assignees.length > 1 && ['ACK','PROGRESS','BLOCKED'].includes(envelope.type) &&
+        current.status==='RUNNING' && this.store.hasResult(current,envelope.from))
+      throw new CodotError('DELIVERY_COMPLETE','Your result was received. Wait for the other assignees.',409);
     if (envelope.type==='ASSIGN' && envelope.payload.integrates?.length && !this.collecting)
       throw new CodotError('INVALID_BATCH','Declare integrations inside a batch');
     if (envelope.type==='ASSIGN' && envelope.to.includes('commander'))
@@ -735,13 +761,24 @@ export class CodotService extends EventEmitter {
       if (latest?.revision !== current?.revision || latest?.status !== current?.status ||
           latest?.reviewer_id !== current?.reviewer_id)
         throw new CodotError('STALE_TASK','Task changed while processing message.',409);
+      if (current && envelope.type==='CANCEL') {
+        envelope.to = [...new Set([...envelope.to,...current.assignees,'commander'])];
+        envelope.payload.stop_required = current.status==='BLOCKED'
+          ? this.pendingStops(current.project_id).filter(h=>h.task_id===current.task_id).map(h=>h.seat)
+          : this.store.stops.required(current,envelope.type,envelope.from);
+      }
       const inserted = this.store.insertMessage(envelope, source);
       if (inserted.duplicate && envelope.type==='REVIEW' &&
           (inserted.message.type!=='REVIEW' || inserted.message.task_id!==envelope.task_id ||
             inserted.message.from!==envelope.from || inserted.message.revision!==envelope.revision ||
             !sameDecision(inserted.message.payload,envelope.payload)))
         throw new CodotError('MESSAGE_ID_CONFLICT','This request conflicts with an existing decision.',409);
-      if (!inserted.duplicate && current && !['CANCELLED','DONE'].includes(current.status))
+      if (!inserted.duplicate && current && (envelope.type==='CANCEL' ||
+          envelope.type==='BLOCKED' && current.assignees.length>1)) {
+        inserted.stopping = this.store.stops.reserve(current,envelope.type,envelope.from);
+      }
+      if (!inserted.duplicate && current && !['CANCELLED','DONE'].includes(current.status) &&
+          !(envelope.type==='RESULT' && inserted.task.status==='RUNNING'))
         this.ledger.record(envelope,source);
       if (!inserted.duplicate && envelope.type === 'REVIEW' && envelope.from === 'commander' &&
           envelope.payload.verdict === 'REWORK') {
@@ -776,6 +813,10 @@ export class CodotService extends EventEmitter {
       timestamp: result.message.timestamp,
     };
     this.emit('event', event);
+    if (envelope.type==='BLOCKED') {
+      for (const seat of result.stopping || []) this.notify(result.task,'STOP_REQUEST',[seat,'relay'],
+        {seat,summary:'同组任务遇阻，请停止写入并明确确认已停止。'},seat);
+    }
     if (envelope.type === 'REVIEW' && envelope.from === 'commander' && result.task.status === 'DONE') {
       this.notify(result.task,'TASK_CLOSED',[...result.task.assignees,result.task.reviewer_id,'relay'],
         {summary:'终审通过，本单结束。'},result.message.seq);
@@ -802,6 +843,8 @@ export class CodotService extends EventEmitter {
       duplicate: false,
       message: result.message,
       task: result.task,
+      ...(result.stopping?.length ? {pending_stops:this.pendingStops(envelope.project_id)
+        .filter(h=>h.task_id===envelope.task_id)} : {}),
       conflicts: taskConflicts,
     };
   }
@@ -836,7 +879,33 @@ export class CodotService extends EventEmitter {
   }
 
   createBatch(tasks,source='api') {
-    if (!this.store.isCodotEnabled()) throw new CodotError('CODOT_DISABLED','CoDot disabled',409);
+    const replay=this.#queueBatch(tasks,source,false);
+    if(replay)return replay;
+    this.dispatchPool();
+    this.emit('event',{kind:'agent'});
+    return tasks.map(t=>this.store.getTask(t.task_id));
+  }
+
+  // Run the same validation, dependency, lock and seat planner as a real
+  // batch. Never cross the dispatchPool boundary that publishes events/files.
+  previewBatch(tasks,source='api') {
+    const rollback = Symbol('preview');
+    let preview;
+    try {
+      this.store.atomic(()=>{
+        this.#queueBatch(tasks,source,true);
+        this.pool.dispatch();
+        preview=this.pool.preview(tasks.map(t=>t.task_id));
+        throw rollback;
+      });
+    } catch (error) {
+      if (error!==rollback) throw error;
+    }
+    return preview;
+  }
+
+  #queueBatch(tasks,source,preview) {
+    if (!preview && !this.store.isCodotEnabled()) throw new CodotError('CODOT_DISABLED','CoDot disabled',409);
     if (!Array.isArray(tasks) || !tasks.length || tasks.length>this.store.speed().batch ||
         tasks.some(t=>typeof t?.task_id!=='string' || !t.task_id.trim() || t.task_id!==t.task_id.trim() ||
           (t.assignees && (!Array.isArray(t.assignees) || t.assignees.some(id=>String(id).trim()==='relay'))) || t.to || t.assignee || t.from) ||
@@ -887,19 +956,16 @@ export class CodotService extends EventEmitter {
     if(tasks.some(t=>this.store.getTask(t.task_id))){
       // A retry is all-or-nothing, just like the original transaction.
       const receipts=tasks.map(t=>this.creationReceipt(t));
-      if(source!=='ui'&&receipts.every(Boolean))return receipts.map(r=>r.task);
+      if(!preview&&source!=='ui'&&receipts.every(Boolean))return receipts.map(r=>r.task);
       throw new CodotError('INVALID_BATCH','Use distinct new task IDs or retry every original message_id.');
     }
     this.store.atomic(()=>{
-      this.collecting=true;
+      this.collecting=preview?'preview':true;
       try {
         for (const task of [...tasks].sort((a,b)=>Number(!!a.integrates?.length)*2+Number(!!a.precheck_of)-Number(!!b.integrates?.length)*2-Number(!!b.precheck_of)))
           this.createTask(task,source);
       } finally { this.collecting=false; }
     });
-    this.dispatchPool();
-    this.emit('event',{kind:'agent'});
-    return tasks.map(t=>this.store.getTask(t.task_id));
   }
 
   // The live group drops superseded members. Read the actual handoff
@@ -1035,7 +1101,7 @@ export class CodotService extends EventEmitter {
   }
 
   dispatchPool(envelope=null,immediate=false,creationFingerprint=null) {
-    if (!this.store.isCodotEnabled()) return;
+    if (!this.store.isCodotEnabled() && this.collecting!=='preview') return;
     if (!envelope && !this.store.db.prepare("SELECT 1 FROM tasks WHERE status='QUEUED' LIMIT 1").get()) return;
     if (this.collecting && envelope) {
       this.pool.queue(envelope,false,creationFingerprint);
@@ -1223,6 +1289,34 @@ export class CodotService extends EventEmitter {
     );
   }
 
+  pendingStops(projectId = null) {
+    return this.store.pendingStops(projectId);
+  }
+
+  confirmStopped({task_id,revision,seat,from,project_id,stopped,message_id} = {}, source = 'api') {
+    if (stopped!==true || !Number.isSafeInteger(revision) || revision<1 ||
+        typeof seat!=='string' || !seat || typeof task_id!=='string' || !task_id)
+      throw new CodotError('INVALID_STOP','Specify task_id, revision, seat and stopped=true.');
+    if (source==='ui' || (from!==seat && from!=='commander') || (source==='spool' && from==='commander'))
+      throw new CodotError('STOP_NOT_AUTHORIZED','Only the affected seat or a verified commander may confirm the stop.',403);
+    const receipt = this.store.atomic(()=>{
+      const task = this.store.getTask(task_id);
+      if (!task) throw new CodotError('TASK_NOT_FOUND','Unknown task.',404);
+      if (task.revision!==revision || (project_id!=null && task.project_id!==project_id))
+        throw new CodotError('STALE_REVISION','Confirm the correct project and revision.',409);
+      const result = this.store.stops.confirm(task,seat,from,source,message_id);
+      if (!result) throw new CodotError('NO_STOP_REQUEST','No stop requested for this seat and revision.',409);
+      return result;
+    });
+    if (!receipt.duplicate) {
+      this.deliverToSpool(receipt.message);
+      this.emit('event',{kind:'message',seq:receipt.message.seq,...receipt,conflicts:[],timestamp:receipt.message.timestamp});
+      this.routeReviews();
+      this.dispatchPool();
+    }
+    return {...receipt,task_id,revision,seat,pending_stops:this.pendingStops(receipt.task.project_id).filter(h=>h.task_id===task_id)};
+  }
+
   cancelTask(taskId, reason = 'Cancelled by user', from = 'commander', source = 'api', revision) {
     const task = this.store.getTask(taskId);
     if (!task) {
@@ -1265,7 +1359,7 @@ export class CodotService extends EventEmitter {
       this.routeReviews();
       this.dispatchPool();
     }
-    return { cancelled };
+    return { cancelled,pending_stops:this.pendingStops(projectId) };
   }
 
   runSelfTest() {
@@ -1616,6 +1710,10 @@ function formatMessageMarkdown(msg) {
     '',
   ];
   if (p.summary) lines.push(String(p.summary), '');
+  if (p.delivery_mode==='all_assignees')
+    lines.push('每名执行席各提交一份 RESULT。收齐后再独立首验。多份独立成果宜拆单。','');
+  if (Array.isArray(p.stop_required) && p.stop_required.length)
+    lines.push('以下执行席停止写入后须确认 STOPPED（原任务及修订，stopped=true）：'+p.stop_required.join(', '),'');
   if (p.seat) lines.push('Seat: ' + p.seat, '');
   if (p.assignment_seq) lines.push('Assignment seq: ' + p.assignment_seq, '');
   if (p.title) lines.push(`## ${p.title}`, '');

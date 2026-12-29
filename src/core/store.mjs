@@ -1,8 +1,12 @@
 import crypto from 'node:crypto';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { StopHolds } from './stops.mjs';
+import { normalizedOverlap, writeScope } from './writes.mjs';
 
-export const MESSAGE_TYPES = ['ASSIGN', 'ACK', 'PROGRESS', 'BLOCKED', 'RESULT', 'REVIEW', 'CANCEL'];
+export { normalizeScopePath, pathsOverlap } from './writes.mjs';
+
+export const MESSAGE_TYPES = ['ASSIGN', 'ACK', 'PROGRESS', 'BLOCKED', 'RESULT', 'REVIEW', 'CANCEL', 'STOPPED'];
 
 export class CodotStore {
   constructor(dbPath, config) {
@@ -13,6 +17,8 @@ export class CodotStore {
     this.db.exec('PRAGMA journal_mode = WAL;');
     this.db.exec('PRAGMA busy_timeout = 5000;');
     this.initSchema();
+    this.jobRequest = this.db.prepare('SELECT request FROM pool_jobs WHERE task_id=? AND revision=?');
+    this.stops = new StopHolds(this);
     this.seedDefaults();
   }
 
@@ -116,6 +122,9 @@ export class CodotStore {
       -- even when a later revision replaces the one row in pool_jobs.
       CREATE TABLE IF NOT EXISTS assignment_requests (
         message_id TEXT PRIMARY KEY, task_id TEXT NOT NULL, revision INTEGER NOT NULL, fingerprint TEXT
+      );
+      CREATE TABLE IF NOT EXISTS pool_jobs (
+        task_id TEXT PRIMARY KEY, revision INTEGER, request TEXT, queued_at INTEGER, reason TEXT
       );
 
       CREATE INDEX IF NOT EXISTS idx_messages_task ON messages (task_id, seq);
@@ -234,6 +243,7 @@ export class CodotStore {
 
   selectReviewerPool({ maxReviewers = this.getMaxReviewers(), excludeIds = [], links = this.links?.(), onlineOnly=false } = {}) {
     const exclude = new Set(excludeIds.filter(Boolean));
+    for (const seat of this.stops.seats()) exclude.add(seat);
     const agents = this.listAgents().filter((a) => a.role === 'reviewer' || a.role === 'worker');
 
     // Eligible: not excluded (author/assignee), not blocked, not busy with OTHER non-CoDot work,
@@ -271,6 +281,42 @@ export class CodotStore {
     return [task.author_id,...task.assignees,...rows.map(r=>r.id),...JSON.parse(reuse?.value||'[]')].filter(Boolean);
   }
 
+  jobRecord({task_id,revision}) {
+    const row = this.jobRequest.get(task_id,revision);
+    return row ? JSON.parse(row.request) : {};
+  }
+
+  writeDeclaration(task) {
+    const {payload={},workspace_binding} = this.jobRecord(task);
+    return {workspace_root:task.workspace_root,resolved_workspace_root:workspace_binding?.real,
+      allowed_paths:task.allowed_paths,track_outputs:task.track_outputs ?? payload.track_outputs ?? [],
+      resource_locks:payload.resource_locks || []};
+  }
+
+  pendingStops(projectId = null) {
+    return this.stops.pending(projectId);
+  }
+
+  hasResult(task, seat) {
+    return !!this.db.prepare(`SELECT 1 FROM messages WHERE task_id=? AND revision=? AND
+      type='RESULT' AND sender=?`).get(task.task_id,task.revision,seat);
+  }
+
+  // Always read the original receipts, including after a review has changed
+  // the task snapshot. An empty submission must not fabricate evidence.
+  resultPayload(task) {
+    const rows = this.db.prepare(`SELECT sender,payload_json,seq,timestamp FROM messages WHERE task_id=?
+      AND revision=? AND type='RESULT' ORDER BY seq`).all(task.task_id,task.revision);
+    const contributions = rows.filter(r=>task.assignees.includes(r.sender))
+      .map(r=>({...JSON.parse(r.payload_json),seat:r.sender,seq:r.seq,at:r.timestamp}));
+    if (!contributions.length) return null;
+    if (task.assignees.length === 1) return {...contributions[0],contributions};
+    const joined = key => contributions.filter(c=>String(c[key]||'').trim())
+      .map(c=>c.seat+' · '+c[key]).join('\n');
+    return { contributions, evidence:joined('evidence'), risks:joined('risks'),
+      artifacts:[...new Set(contributions.flatMap(c=>toStringList(c.artifacts)))] };
+  }
+
   speed() {
     const mode = this.getMeta('speed','turbo');
     const [parallel,batch] = {eco:[3,3],balanced:[6,12],turbo:[6,24]}[mode];
@@ -299,7 +345,9 @@ export class CodotStore {
     if (!group) return own;
     const combined=[...group.tasks,group.build].flatMap(t=>this.participants(t));
     // If all six seats contributed, split the reviews while excluding each item's contributors.
-    const independent=this.listAgents().some(a=>['worker','reviewer'].includes(a.role)&&!combined.includes(a.id));
+    const links=this.links?.();
+    const independent=this.listAgents().some(a=>['worker','reviewer'].includes(a.role) &&
+      !combined.includes(a.id) && (links?.get(a.id)?.model || 'native')==='native');
     return independent ? combined : own;
   }
 
@@ -362,7 +410,7 @@ export class CodotStore {
     const timeout=mode==='turbo'?45000:90000;
     const executing = this.db.prepare(`SELECT count(DISTINCT j.value) n FROM tasks t,json_each(t.assignees_json) j
       WHERE t.status IN ('ASSIGNED','RUNNING','REWORK')`).get().n;
-    const maxReviewers = Math.min(this.getMaxReviewers(),Math.max(0,cap-executing));
+    const maxReviewers = Math.min(this.getMaxReviewers(),Math.max(0,cap-executing-this.stops.seats().size));
     const pending = this.db
       .prepare("SELECT task_id,revision,reviewer_id,assignees_json,author_id FROM tasks WHERE status = 'PENDING_REVIEW' ORDER BY created_at ASC, task_id ASC")
       .all()
@@ -677,8 +725,9 @@ export class CodotStore {
   }
 
   reconcileSeats() {
+    const stopping = this.stops.seats();
     for (const a of this.listAgents()) {
-      if (!a.current_task_id || a.activity_scope === 'OTHER') continue;
+      if (!a.current_task_id || a.activity_scope === 'OTHER' || stopping.has(a.id)) continue;
       const task = this.getTask(a.current_task_id);
       if (!task || !['CANCELLED', 'DONE'].includes(task.status)) continue;
       const other = this.db.prepare(`SELECT task_id,title,project_id,status FROM tasks
@@ -705,7 +754,9 @@ export class CodotStore {
       throw Error('Message ID reserved for an assignment. Use a different message_id.');
     const timestamp = envelope.timestamp || new Date().toISOString();
     const recipients = Array.isArray(envelope.to) ? envelope.to : [envelope.to].filter(Boolean);
-    let dedupKey = ['PROGRESS','WAKE','REVIEW_REQUEST','REVIEW_RELEASE','TASK_CLOSED','ACK_TIMEOUT','REVIEW_PREVIEW','REVIEW_NUDGE','FINAL_REMINDER'].includes(envelope.type)
+    let dedupKey = envelope.type==='STOPPED'
+      ? `${envelope.project_id}|${envelope.task_id}|${envelope.revision}|STOPPED|${envelope.payload.seat}`
+      : ['PROGRESS','WAKE','REVIEW_REQUEST','REVIEW_RELEASE','TASK_CLOSED','ACK_TIMEOUT','REVIEW_PREVIEW','REVIEW_NUDGE','FINAL_REMINDER','STOP_TIMEOUT','STOP_REQUEST'].includes(envelope.type)
       ? `${envelope.project_id}|${envelope.task_id}|${envelope.revision}|${envelope.type}|${envelope.from}|${messageId}`
       : `${envelope.project_id}|${envelope.task_id}|${envelope.revision}|${envelope.type}|${envelope.from}`;
     // A commander may explicitly resolve an escalation. The service checks
@@ -757,7 +808,7 @@ export class CodotStore {
     const now = msg.timestamp;
 
     // Keep late receipts in the audit log without resurrecting the task.
-    if (['WAKE','REVIEW_REQUEST','REVIEW_RELEASE','TASK_CLOSED','ACK_TIMEOUT','REVIEW_PREVIEW','REVIEW_NUDGE','FINAL_REMINDER'].includes(msg.type)) return existing;
+    if (['WAKE','REVIEW_REQUEST','REVIEW_RELEASE','TASK_CLOSED','ACK_TIMEOUT','REVIEW_PREVIEW','REVIEW_NUDGE','FINAL_REMINDER','STOPPED','STOP_TIMEOUT','STOP_REQUEST'].includes(msg.type)) return existing;
     if (existing && (msg.revision < existing.revision ||
         (msg.type !== 'ASSIGN' && (msg.revision !== existing.revision ||
           ['CANCELLED','DONE'].includes(existing.status))))) return existing;
@@ -894,13 +945,32 @@ export class CodotStore {
           activity_project: msg.project_id,
           current_task_id: msg.task_id,
         });
+        for (const id of next.assignees) {
+          if (id !== msg.from) this.db.prepare(`UPDATE agents SET status='IDLE',activity_scope='IDLE',
+            current_task_id=NULL,activity_project=NULL,activity_label='' WHERE id=? AND current_task_id=?
+            AND activity_scope='CODOT' AND status!='STOPPING'`).run(id,msg.task_id);
+        }
         break;
       case 'RESULT': {
+        if (next.assignees.length > 1) {
+          const team = this.resultPayload(next);
+          next.artifacts = team.artifacts;
+          next.evidence = team.evidence;
+          next.risks = team.risks;
+          if (team.contributions.length < next.assignees.length) {
+            next.status = 'RUNNING';
+            this.updateAgent(msg.from,{status:'WAITING_TEAM',activity_scope:'CODOT',
+              activity_label:'已交付，等待其他成员',activity_project:msg.project_id,current_task_id:msg.task_id});
+            this.upsertTask(next);
+            return this.getTask(msg.task_id);
+          }
+        } else {
+          if (p.artifacts) next.artifacts = toStringList(p.artifacts);
+          if (p.evidence) next.evidence = String(p.evidence);
+          if (p.risks !== undefined) next.risks = String(p.risks);
+        }
         next.status = 'PENDING_REVIEW';
         next.author_id = msg.from;
-        if (p.artifacts) next.artifacts = toStringList(p.artifacts);
-        if (p.evidence) next.evidence = String(p.evidence);
-        if (p.risks !== undefined) next.risks = String(p.risks);
         // Persist task first so both active-coding checks and load calculation are exact.
         this.upsertTask(next);
         const stillCoding = this.db
@@ -1078,20 +1148,23 @@ export class CodotStore {
 
   computePathConflicts(focus=null,tasks=this.listOpenTasks()) {
     const activeStatuses = new Set(['QUEUED','ASSIGNED', 'RUNNING', 'PENDING_REVIEW', 'PENDING_FINAL', 'REWORK']);
-    const active = tasks.filter((t) => activeStatuses.has(t.status) && t.allowed_paths.length > 0);
+    const active = tasks.filter(t => activeStatuses.has(t.status));
+    const cache = new Map();
     const locks = [];
     const conflicts = [];
 
-    for (const t of active) {
-      const wsRoot = path.resolve(t.workspace_root);
-      for (const p of t.allowed_paths) {
-        const rawTarget = String(p).split('*')[0] || '.';
-        const resolved = path.resolve(wsRoot, rawTarget);
+    const held = new Map();
+    for (const h of this.pendingStops()) {
+      if (!held.has(h.task_id)) held.set(h.task_id,{...h,status:'STOPPING',assignees:[]});
+      held.get(h.task_id).assignees.push(h.seat);
+    }
+    for (const t of [...active,...held.values()]) {
+      const scope = t.status==='STOPPING' ? t : this.writeDeclaration(t);
+      for (const entry of writeScope(scope,cache)) {
         locks.push({
           task_id: t.task_id,
           assignees: t.assignees,
-          path: p,
-          normalized: normalizeScopePath(resolved),
+          ...entry,
           status: t.status,
         });
       }
@@ -1100,12 +1173,15 @@ export class CodotStore {
     // On a receipt only the changed task's conflicts are returned. Keep
     // the original order of each pair without comparing unrelated locks.
     const targets=focus?locks.flatMap((l,i)=>l.task_id===focus?[i]:[]):null;
+    const reported=new Set();
     for (const i of targets||locks.keys()) {
       for (let j = focus?0:i+1; j < locks.length; j++) {
         const a = locks[Math.min(i,j)];
         const b = locks[Math.max(i,j)];
         if (a.task_id === b.task_id) continue;
-        if (pathsOverlap(a.normalized, b.normalized)) {
+        const pair=a.task_id+'|'+b.task_id;
+        if (!reported.has(pair) && normalizedOverlap(a.normalized, b.normalized)) {
+          reported.add(pair);
           conflicts.push({
             task_a: a.task_id,
             task_b: b.task_id,
@@ -1145,6 +1221,7 @@ export class CodotStore {
       messages,
       locks,
       conflicts,
+      pending_stops: this.pendingStops(),
       reviewer_pool: {
         max_reviewers: this.getMaxReviewers(),
         queued_reviews: queuedReviews,
@@ -1155,20 +1232,6 @@ export class CodotStore {
       base_url: this.config.baseUrl,
     };
   }
-}
-
-export function normalizeScopePath(p) {
-  let clean = String(p || '').trim().replace(/\\/g, '/').replace(/^\.\//, '');
-  clean = clean.replace(/\/+$/, '');
-  if (process.platform === 'win32') clean = clean.toLowerCase();
-  return clean;
-}
-
-export function pathsOverlap(a, b) {
-  if (!a || !b) return false;
-  if (a === '*' || b === '*' || a === '.' || b === '.') return true;
-  if (a === b) return true;
-  return a.startsWith(`${b}/`) || b.startsWith(`${a}/`);
 }
 
 function mapMessageTypeToStatus(type, payload) {

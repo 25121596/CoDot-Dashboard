@@ -73,9 +73,8 @@ export class ReviewDesk {
       return values.slice(0,6).map(x=>text(x,180));
     };
     const source=this.last(t,'RESULT');
-    const result=this.store.resultPayload ? this.store.resultPayload(t)||{} : this.content(source);
-    const contributions=this.store.resultPayload ? result.contributions||[]
-      : source?[{...result,seq:source.seq,at:source.timestamp,seat:source.sender}]:[];
+    const result=this.store.resultPayload(t)||{};
+    const contributions=result.contributions||[];
     const latest=contributions.at(-1);
     const row=this.last(t,'REVIEW');
     const first=row?.sender==='commander'?this.independent.get(t.task_id,t.revision):row;

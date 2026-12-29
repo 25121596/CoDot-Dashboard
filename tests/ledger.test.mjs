@@ -74,7 +74,9 @@ test('approved cache must still belong to the active source revision at dispatch
   assert.equal(store.getTask('B').status,'RUNNING');
   assert.equal(fs.existsSync(file('out.txt')),false);
   service.cancelTask('B');
-  create('C',tracked,'worker-3');
+  assert.equal(create('C',tracked,'worker-3').status,'QUEUED');
+  service.confirmStopped({task_id:'B',revision:1,seat:'worker-3',from:'worker-3',stopped:true});
+  assert.equal(store.getTask('C').status,'ASSIGNED');
   assert.ok(!ledger.assigned('C',1).cache_candidate);
 });
 

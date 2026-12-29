@@ -38,6 +38,7 @@ export class Runtime {
 
   links(){
     const now=Date.now();
+    const stopping = this.store.stops.seats();
     return new Map(workers(this.store).map(a=>{
       const c=this.clients.get(a.id);
       const model=c?.model||'native';
@@ -49,7 +50,7 @@ export class Runtime {
       const connected=!c?.sleeping&&(waiting||!!c&&!c.dormant&&now-c.seen<45000);
       const lost=!connected&&seen&&(!watch||now-seen>=45000);
       const executing=['ASSIGNED','RUNNING','REWORK'].includes(a.status);
-      const state=c?.sleeping?'SLEEPING':lost?'LOST':
+      const state=stopping.has(a.id)?'STOPPING':c?.sleeping?'SLEEPING':lost?'LOST':
         a.status==='REVIEWING'?'REVIEWING':executing?(a.status==='ASSIGNED'?'RECOVERING':'EXECUTING'):
         a.activity_scope!=='IDLE'?'BUSY':connected?'READY':seen?'ONLINE':'UNKNOWN';
       return [a.id,{id:a.id,state,model,seen:seen||null,connected,remote:c?.remote||false,
@@ -103,10 +104,20 @@ export class Runtime {
       }
     }
     const reply={session:id,enabled:this.store.isCodotEnabled(),renew_ms:15000};
+    const holds = this.store.pendingStops().filter(h=>h.seat===seat);
+    if (holds.length) {
+      reply.pending_stops = holds.map(({task_id,revision,project_id,seat})=>({task_id,revision,project_id,seat}));
+      return reply;
+    }
     if(!reply.enabled||sleep)return reply;
     if(task) {
+      if (task.assignees.length>1 && this.store.hasResult(task,seat)) {
+        reply.waiting_for_team={task_id:task.task_id,revision:task.revision};
+        return reply;
+      }
       if((payload?.model||'native')!==model)throw Error('Model mismatch');
       reply.job={id:task.task_id,revision:task.revision,status:task.status,project:task.project_id,
+        ...(task.assignees.length>1?{assignees:task.assignees,delivery_mode:'all_assignees'}:{}),
         objective:task.objective,progress:task.evidence,artifacts:task.artifacts,effort:payload?.effort,
         resume:payload?.resume,allow_remote:payload?.allow_remote===true,acceptance:task.acceptance};
     }
@@ -205,7 +216,7 @@ export class Runtime {
     // cannot permanently starve other recipients or delayed stop instructions.
     const batch=this.db.prepare(`SELECT d.seq,d.error FROM deliveries d
       LEFT JOIN messages m ON m.seq=d.seq
-      WHERE ? OR m.seq IS NULL OR m.type IN ('CANCEL','TASK_CLOSED','REVIEW_RELEASE')
+      WHERE ? OR m.seq IS NULL OR m.type IN ('CANCEL','TASK_CLOSED','REVIEW_RELEASE','STOPPED','STOP_REQUEST','STOP_TIMEOUT')
       ORDER BY d.seq<=?,d.seq LIMIT 16`)
       .all(Number(this.store.isCodotEnabled()),this.retryAfter);
     const drop=this.db.prepare('DELETE FROM deliveries WHERE seq=?');
@@ -234,6 +245,8 @@ export class Runtime {
         else if(!this.store.isReviewHead(task))continue;
       }
       if(m.type==='REVIEW_RELEASE'&&(obsolete||m.to.includes(task.reviewer_id)))pending=[];
+      if(['STOP_REQUEST','STOP_TIMEOUT'].includes(m.type) && !this.store.pendingStops(m.project_id)
+        .some(h=>h.task_id===m.task_id && h.revision===m.revision && h.seat===m.payload.seat))pending=[];
       if(pending.length)this.service.deliverToSpool(m,pending);
       else drop.run(seq);
     }
