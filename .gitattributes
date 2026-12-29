@@ -2,3 +2,4 @@
 *.py text eol=lf
 src/cli.mjs text eol=lf
 *.desktop.in text eol=lf
+docs/MCP.md text eol=lf
