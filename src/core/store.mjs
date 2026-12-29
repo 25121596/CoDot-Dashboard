@@ -215,7 +215,13 @@ export class CodotStore {
     return map;
   }
 
-  selectReviewerPool({ maxReviewers = this.getMaxReviewers(), excludeIds = [], links = this.links?.() } = {}) {
+  requiresOnlineReview(task) {
+    this.onlineReviewQuery ??= this.db.prepare(`SELECT json_extract(payload_json,'$.require_review_online') flag
+      FROM messages WHERE task_id=? AND revision=? AND type='ASSIGN' ORDER BY seq DESC LIMIT 1`);
+    return this.onlineReviewQuery.get(task.task_id,task.revision)?.flag===1;
+  }
+
+  selectReviewerPool({ maxReviewers = this.getMaxReviewers(), excludeIds = [], links = this.links?.(), onlineOnly=false } = {}) {
     const exclude = new Set(excludeIds.filter(Boolean));
     const agents = this.listAgents().filter((a) => a.role === 'reviewer' || a.role === 'worker');
 
@@ -223,6 +229,7 @@ export class CodotStore {
     // and not currently executing/assigned a CoDot coding task.
     const eligible = agents.filter((a) => {
       const link=links?.get(a.id);
+      if (onlineOnly && !link?.connected) return false;
       if (link && (link.model!=='native'||['LOST','SLEEPING'].includes(link.state)))return false;
       if (exclude.has(a.id)) return false;
       if (a.status === 'BLOCKED' || a.activity_scope === 'BLOCKED') return false;
@@ -300,7 +307,8 @@ export class CodotStore {
   pickBestReviewer(task, extraExclude = []) {
     const excludeIds = this.participants(task).concat(extraExclude);
     const links=this.links?.();
-    const pool = this.selectReviewerPool({ maxReviewers: this.getMaxReviewers(), excludeIds, links });
+    const pool = this.selectReviewerPool({ maxReviewers: this.getMaxReviewers(), excludeIds, links,
+      onlineOnly:this.requiresOnlineReview(task) });
     if (pool.length === 0) {
       return null;
     }
@@ -378,9 +386,13 @@ export class CodotStore {
       const c = claims.get(task.task_id);
       const held=locked(task);
       const cooling = c && !held && (c.seat===task.reviewer_id || now<c.expires+(c.released?0:60000));
-      const pool = candidates.filter(a=>!excludeIds.includes(a.id) && (!cooling || a.id!==c.seat) &&
-        (loads.size<maxReviewers || loads.has(a.id)));
       const request=requests.get(task.task_id);
+      const onlineOnly=this.requiresOnlineReview(task);
+      // A just-served standby call disconnects while the client is claiming.
+      // Keep that specific offer stable, never send a new one on a stale watch.
+      const pool = candidates.filter(a=>!excludeIds.includes(a.id) && (!cooling || a.id!==c.seat) &&
+        (!onlineOnly || online(a) || (request?.seat===a.id && recent(a))) &&
+        (loads.size<maxReviewers || loads.has(a.id)));
       const prior=pool.find(a=>a.id===task.reviewer_id);
       const head=prior && request?.seat===prior.id && prior.current_task_id===task.task_id;
       const owner=group && owners.get(group);
@@ -486,9 +498,12 @@ export class CodotStore {
 
   listProjects(tasks = null) {
     const projects = new Map();
+    const policies=this.speed().projects;
     const add = ({project_id, workspace_root}) => {
+      const policy=Object.hasOwn(policies,project_id)?policies[project_id]:{};
       if (!projects.has(project_id)) projects.set(project_id,
-        { project_id, workspace_root, active:0, blocked:0, done:0, queued:0, total:0 });
+        { project_id, workspace_root, active:0, blocked:0, done:0, queued:0, total:0,
+          require_online:policy.require_online===true,require_review_online:policy.require_review_online===true });
       return projects.get(project_id);
     };
     add(this.getWorkspace());

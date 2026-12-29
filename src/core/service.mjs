@@ -735,15 +735,24 @@ export class CodotService extends EventEmitter {
     };
   }
 
-  configureSpeed({mode,project_id,priority=0,min=0,max=6}) {
+  configureSpeed({mode,project_id,priority,min,max,require_online,require_review_online}) {
     const policy=this.store.speed();
     if (mode!==undefined && !['turbo','balanced','eco'].includes(mode))
       throw new CodotError('INVALID_MODE','Unknown speed');
+    if ([require_online,require_review_online].some(v=>v!==undefined && (typeof v!=='boolean'||!project_id)))
+      throw new CodotError('INVALID_POLICY','Online requirements need a project_id and boolean flags');
     if (project_id!==undefined) {
+      // A partial policy update must not erase the other controls.
+      const previous=Object.hasOwn(policy.projects,project_id)?policy.projects[project_id]:{};
+      if(priority===undefined)priority=previous.priority??0;
+      if(min===undefined)min=previous.min??0;
+      if(max===undefined)max=previous.max??6;
       if (!this.store.listProjects().some(p=>p.project_id===project_id) ||
           ![priority,min,max].every(Number.isInteger) || min<0 || max<1 || min>max || max>6 || priority<0 || priority>100)
         throw new CodotError('INVALID_LIMIT','Invalid project limits');
-      const projects={...policy.projects,[project_id]:{priority,min,max}};
+      const projects={...policy.projects,[project_id]:{priority,min,max,
+        require_online:require_online??previous.require_online??false,
+        require_review_online:require_review_online??previous.require_review_online??false}};
       if (Object.values(projects).reduce((n,x)=>n+x.min,0)>6)
         throw new CodotError('INVALID_LIMIT','项目最低保障席位总数超过六席');
       this.store.setMeta('project_limits',JSON.stringify(projects));
@@ -996,7 +1005,8 @@ export class CodotService extends EventEmitter {
     const charter = readCharterStatus(this.config);
     const payload = {
       kind:input.kind,estimate_min:input.estimate_min,model:input.model,effort:input.effort,
-      allow_remote:input.allow_remote===true,require_online:input.require_online===true,
+      allow_remote:input.allow_remote===true,require_online:input.require_online,
+      require_review_online:input.require_review_online,
       track_inputs:input.track_inputs,track_outputs:input.track_outputs,cache_key:input.cache_key,
       prepare_for:input.prepare_for,precheck_of:input.precheck_of,
       integrates: input.integrates?.map(id=>({task_id:id,revision:this.store.getTask(id)?.revision})),
@@ -1140,6 +1150,7 @@ export class CodotService extends EventEmitter {
       {
         task_id: taskId,
         title: `Self-Test Loopback (${taskId})`,
+        require_online:false,require_review_online:false,
         assignee: 'worker-2',
         reviewer_id: 'reviewer-1',
         objective: 'Simulated local relay self-test verifying ASSIGN -> ACK -> RESULT -> REVIEW -> DONE without invoking any external model.',
@@ -1323,6 +1334,14 @@ export class CodotService extends EventEmitter {
     if (!existing && known && path.relative(known, workspaceRoot))
       throw new CodotError('PROJECT_MISMATCH','Update the registered project directory first.',409);
     if (type === 'ASSIGN') {
+      // Snapshot the effective transport policy on this revision, including
+      // raw envelopes. Subsequent policy edits apply only to future work.
+      const limits=this.store.speed().projects;
+      const defaults=Object.hasOwn(limits,projectId)?limits[projectId]:{};
+      for (const field of ['require_online','require_review_online']) {
+        if(payload[field]===undefined)payload[field]=defaults[field]===true;
+        if(typeof payload[field]!=='boolean')throw new CodotError('INVALID_POLICY',field+' must be boolean');
+      }
       for (const field of ['allowed_paths', 'forbidden_paths']) {
         if (!payload[field]) continue;
         const safePaths = normalizeList(payload[field]);

@@ -129,7 +129,8 @@ export class ReviewDesk {
     if(expected?.length!==group.tasks.length||group.tasks.some(t=>!firstStage(t)))return;
     const excludeIds=[build,...group.tasks].flatMap(t=>this.store.participants(t));
     const loads=this.store.getReviewerLoadMap();
-    const reader=this.store.selectReviewerPool({maxReviewers:6,excludeIds})
+    const onlineOnly=[build,...group.tasks].some(t=>this.store.requiresOnlineReview(t));
+    const reader=this.store.selectReviewerPool({maxReviewers:6,excludeIds,onlineOnly})
       .find(a=>(!seat||seat===a.id)&&!loads.has(a.id)&&a.activity_scope==='IDLE');
     if(reader)return {id:reader.id,tasks:group.tasks};
   }
