@@ -2,7 +2,8 @@ import crypto from 'node:crypto';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { StopHolds } from './stops.mjs';
-import { normalizedOverlap, writeScope } from './writes.mjs';
+import { CodotError } from './errors.mjs';
+import { entriesOverlap, writeScope } from './writes.mjs';
 
 export { normalizeScopePath, pathsOverlap } from './writes.mjs';
 
@@ -287,8 +288,8 @@ export class CodotStore {
   }
 
   writeDeclaration(task) {
-    const {payload={},workspace_binding} = this.jobRecord(task);
-    return {workspace_root:task.workspace_root,resolved_workspace_root:workspace_binding?.real,
+    const {payload={},workspace_binding,dispatched_scope} = this.jobRecord(task);
+    return {workspace_root:task.workspace_root,resolved_workspace_root:workspace_binding?.real,dispatched_scope,
       allowed_paths:task.allowed_paths,track_outputs:task.track_outputs ?? payload.track_outputs ?? [],
       resource_locks:payload.resource_locks || []};
   }
@@ -347,7 +348,7 @@ export class CodotStore {
     // If all six seats contributed, split the reviews while excluding each item's contributors.
     const links=this.links?.();
     const independent=this.listAgents().some(a=>['worker','reviewer'].includes(a.role) &&
-      !combined.includes(a.id) && (links?.get(a.id)?.model || 'native')==='native');
+      !combined.includes(a.id) && !links?.get(a.id)?.remote && (links?.get(a.id)?.model || 'native')==='native');
     return independent ? combined : own;
   }
 
@@ -751,7 +752,7 @@ export class CodotStore {
     const reserved = this.db.prepare('SELECT task_id,revision FROM assignment_requests WHERE message_id=?').get(messageId);
     if (reserved && (source !== 'pool' || envelope.type !== 'ASSIGN' ||
         reserved.task_id !== envelope.task_id || reserved.revision !== envelope.revision))
-      throw Error('Message ID reserved for an assignment. Use a different message_id.');
+      throw new CodotError('MESSAGE_ID_CONFLICT','Message ID reserved for an assignment. Use a different message_id.',409);
     const timestamp = envelope.timestamp || new Date().toISOString();
     const recipients = Array.isArray(envelope.to) ? envelope.to : [envelope.to].filter(Boolean);
     let dedupKey = envelope.type==='STOPPED'
@@ -769,6 +770,9 @@ export class CodotStore {
     if (byId) {
       return { duplicate: true, message: hydrateMessage(byId), reason: 'DUPLICATE_MESSAGE_ID' };
     }
+    if (['ACK','PROGRESS','RESULT','BLOCKED','REVIEW','CANCEL'].includes(envelope.type) &&
+        !this.db.prepare('SELECT 1 FROM tasks WHERE task_id=?').get(envelope.task_id))
+      throw new CodotError('NOT_ASSIGNED','No assignment exists for this task.',409);
     const byKey = this.db.prepare('SELECT * FROM messages WHERE dedup_key = ?').get(dedupKey);
     if (byKey) {
       return { duplicate: true, message: hydrateMessage(byKey), reason: 'DUPLICATE_EVENT_KEY' };
@@ -868,35 +872,7 @@ export class CodotStore {
       return this.getTask(msg.task_id);
     }
 
-    if (!existing) {
-      this.upsertTask({
-        task_id: msg.task_id,
-        project_id: msg.project_id,
-        title: msg.task_id,
-        revision: msg.revision,
-        supersedes: null,
-        status: mapMessageTypeToStatus(msg.type, p),
-        assignees: msg.from !== 'commander' && msg.from !== 'relay' ? [msg.from] : [],
-        reviewer_id: 'reviewer-1',
-        author_id: msg.type === 'RESULT' ? msg.from : null,
-        objective: String(p.objective || ''),
-        inputs: [],
-        allowed_paths: [],
-        forbidden_paths: [],
-        deliverables: [],
-        acceptance: [],
-        artifacts: toStringList(p.artifacts),
-        evidence: String(p.evidence || ''),
-        risks: String(p.risks || ''),
-        last_review_verdict: msg.type === 'REVIEW' ? String(p.verdict || '') : null,
-        last_review_by: msg.type === 'REVIEW' ? msg.from : null,
-        last_review_notes: msg.type === 'REVIEW' ? String(p.notes || p.evidence || '') : null,
-        workspace_root: msg.workspace_root,
-        created_at: now,
-        updated_at: now,
-      });
-      return this.getTask(msg.task_id);
-    }
+    if (!existing) return null;
 
     const next = { ...existing, updated_at: now };
     if (msg.revision >= existing.revision) {
@@ -1180,7 +1156,7 @@ export class CodotStore {
         const b = locks[Math.max(i,j)];
         if (a.task_id === b.task_id) continue;
         const pair=a.task_id+'|'+b.task_id;
-        if (!reported.has(pair) && normalizedOverlap(a.normalized, b.normalized)) {
+        if (!reported.has(pair) && entriesOverlap(a,b)) {
           reported.add(pair);
           conflicts.push({
             task_a: a.task_id,
@@ -1231,19 +1207,6 @@ export class CodotStore {
       spool_dir: this.config.spoolDir,
       base_url: this.config.baseUrl,
     };
-  }
-}
-
-function mapMessageTypeToStatus(type, payload) {
-  switch (type) {
-    case 'ASSIGN': return 'ASSIGNED';
-    case 'ACK': return 'RUNNING';
-    case 'PROGRESS': return 'RUNNING';
-    case 'BLOCKED': return 'BLOCKED';
-    case 'RESULT': return 'PENDING_REVIEW';
-    case 'REVIEW': return String(payload?.verdict || 'PASS').toUpperCase() === 'REWORK' ? 'REWORK' : 'PENDING_FINAL';
-    case 'CANCEL': return 'CANCELLED';
-    default: return 'ASSIGNED';
   }
 }
 

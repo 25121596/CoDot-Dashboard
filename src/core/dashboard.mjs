@@ -136,12 +136,11 @@ export function attentionHints(service, tasks, seats, impact) {
   const online = new Set(seats.filter(a => a.connected).map(a => a.id));
   const candidates = store.selectReviewerPool({maxReviewers:6}).filter(a => online.has(a.id));
   const groups = candidates.length ? store.reviewGroups() : null;
-  const policies = store.speed().projects;
   for (const t of pending) {
     if (service.reviews.claimed(t)) continue;
     const excluded = groups ? store.reviewExclusions(t,groups.get(t.task_id)) : [];
     if (!candidates.some(a => !excluded.includes(a.id))) {
-      const file = policies[t.project_id]?.require_review_online ? '' : '，或核对独立席的文件收件箱';
+      const file = store.requiresOnlineReview(t) ? '' : '，或核对独立席的文件收件箱';
       hints.set(t.task_id,'暂无可用的在线独立首验席。请连接未参与本单的原生席位'+file+'。');
     } else if (t.reviewer_id !== 'waiting' && !online.has(t.reviewer_id)) {
       hints.set(t.task_id,'首验席尚未确认在线。请检查收件箱，或在「任务与日志」重平衡。');

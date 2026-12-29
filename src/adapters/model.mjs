@@ -1,4 +1,4 @@
-// Shared by the optional model worker and the explicit DeepSeek client.
+// The direct R1 client ships in the plugin, independent of the optional worker.
 // Bound the entire wire response (including any hidden reasoning), then
 // return only the answer. Never include the URL, key or error body in logs.
 export async function readJsonResponse(response,limit=2*1024*1024) {
@@ -17,7 +17,7 @@ export async function readJsonResponse(response,limit=2*1024*1024) {
   catch { throw Error('Invalid model response'); }
 }
 
-export async function postCompletion({endpoint,model,protocol},headers,body,signal,requireModel=false) {
+export async function postCompletion({endpoint,model,protocol},headers,body,signal) {
   let response;
   try {
     response=await fetch(endpoint,{method:'POST',redirect:'error',headers,body:JSON.stringify(body),signal});
@@ -25,11 +25,12 @@ export async function postCompletion({endpoint,model,protocol},headers,body,sign
     throw Error(signal?.aborted?'Generation interrupted or timed out':'Model connection failed');
   }
   const r=await readJsonResponse(response);
-  if ((requireModel||r?.model) && r?.model!==model) throw Error('Unexpected response model');
+  if (r?.error) throw Error('Model reported a generation error');
+  if (r?.model!==model) throw Error('Unexpected response model');
   const choice=r?.choices?.[0];
   const answer=protocol==='ollama'?r?.message?.content:choice?.message?.content;
   if (r?.done_reason==='length'||choice?.finish_reason==='length') throw Error('Generation reached token limit');
-  if (r?.done===false || (choice?.finish_reason && choice.finish_reason!=='stop'))
+  if (r.done===false || (r.done_reason && r.done_reason!=='stop') || (choice?.finish_reason && choice.finish_reason!=='stop'))
     throw Error('Generation did not finish normally');
   // Older local adapters put reasoning inside a tagged content block.
   const text=typeof answer==='string'?answer.replace(/^\s*<think>[\s\S]*?<\/think>\s*/i,''):'';

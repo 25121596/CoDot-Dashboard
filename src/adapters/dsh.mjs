@@ -1,5 +1,5 @@
 import {createHash,randomUUID} from 'node:crypto';
-import {readFile} from 'node:fs/promises';
+import {readFile,realpath} from 'node:fs/promises';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
@@ -76,7 +76,8 @@ export async function harness(action,{request_id,text,timeout_seconds=25,allow_r
   const url=await endpoint();
   // Namespace IDs across installations. Status never reveals unrelated tasks,
   // session IDs, inbox text, credentials, or the bridge's recent history.
-  const scope=createHash('sha256').update(config.dataDir).digest('hex').slice(0,16);
+  const dir=await realpath(config.dataDir).catch(()=>path.resolve(config.dataDir));
+  const scope=createHash('sha256').update(process.platform==='win32'?dir.toLowerCase():dir).digest('hex').slice(0,16);
   const task_id=request_id && 'codot.'+scope+'.'+request_id;
   const base={provider:'dsh',request_id};
   if(!ask) {

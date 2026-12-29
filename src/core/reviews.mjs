@@ -105,8 +105,8 @@ export class ReviewDesk {
       packet.waiting_since=Date.parse(row.timestamp);
     }
     if(full){
-      packet.results=contributions.map(({seat,at,seq,task_url,model_usage,evidence,artifacts,risks})=>
-        ({from:seat,at,seq,task_url,model_usage,evidence,artifacts,risks}));
+      packet.results=contributions.map(({seat,at,seq,task_url,executor,model,model_usage,evidence,artifacts,risks})=>
+        ({from:seat,at,seq,task_url,executor,model,model_usage,evidence,artifacts,risks}));
       packet.model_usage=latest?.model_usage;
       packet.task_url=latest?.task_url;
       packet.result_at=latest?.at;

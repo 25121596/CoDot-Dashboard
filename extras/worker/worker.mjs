@@ -2,7 +2,6 @@ import fs from 'node:fs';
 import path from 'node:path';
 import {createHash} from 'node:crypto';
 import {setTimeout as delay} from 'node:timers/promises';
-import {postCompletion} from '../../src/adapters/model.mjs';
 
 // No tool execution. A remote model receives only the objective.
 export function readProfile(file) {
@@ -30,6 +29,15 @@ export function readProfile(file) {
 export async function generate(p,job,signal) {
   if(p.remote && !job.allow_remote)throw Error('Remote processing was not authorized');
   if(job.effort && job.effort!==p.effort)throw Error('Incompatible reasoning setting');
+  const r1=/^(?:[\w.-]+\/)?deepseek-r1(?:[-.:][\w.:-]+)?$/i.test(p.model);
+  // This directory also ships on its own. A local Ollama daemon can proxy
+  // hosted models, so verify the R1 tag before including the objective.
+  if(r1 && p.protocol==='ollama' && !p.remote) {
+    const tags=await fetch(new URL('/api/tags',p.endpoint),{redirect:'error',signal});
+    const models=tags.ok?(await tags.json()).models:[];
+    if(!Array.isArray(models)||!models.some(m=>m?.name===p.model&&!m.remote_host&&!m.remote_model))
+      throw Error('Exact local R1 tag unavailable');
+  }
   const headers={'Content-Type':'application/json'};
   if(p.api_key_env)headers.Authorization='Bearer '+process.env[p.api_key_env];
   const body={model:p.model,messages:[{role:'user',content:job.objective}],stream:false};
@@ -54,8 +62,18 @@ export async function generate(p,job,signal) {
   }
   if(p.protocol==='ollama')body.options={num_predict:p.max_tokens};
   else { body.max_tokens=p.max_tokens; if(p.effort)body.reasoning_effort=p.effort; }
-  const r=await postCompletion(p,headers,body,signal);
-  const text=r.text;
+  const res=await fetch(p.endpoint,{method:'POST',redirect:'error',headers,body:JSON.stringify(body),signal});
+  if(!res.ok)throw Error('Model HTTP '+res.status);
+  const r=await res.json();
+  if((r1||r.model) && r.model!==p.model)throw Error('Unexpected response model');
+  const choice=r.choices?.[0];
+  if(r.done_reason==='length'||choice?.finish_reason==='length')throw Error('Generation reached token limit');
+  if(r.error||r.done===false||(r.done_reason&&r.done_reason!=='stop')||(choice?.finish_reason&&choice.finish_reason!=='stop'))
+    throw Error('Model generation failed');
+  let text=p.protocol==='ollama'?r.message?.content:choice?.message?.content;
+  if(r1 && typeof text==='string')text=text.replace(/^\s*<think>[\s\S]*?<\/think>\s*/i,'');
+  if(typeof text!=='string'||!text.trim()||Buffer.byteLength(text)>96000||(r1&&/<\/?think>/i.test(text)))
+    throw Error('Invalid or oversized model output');
   const input=r.usage?.prompt_tokens??r.prompt_eval_count,output=r.usage?.completion_tokens??r.eval_count;
   const count=n=>Number.isSafeInteger(n)&&n>=0;
   const breakdown=count(input)&&count(output);

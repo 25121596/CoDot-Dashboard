@@ -173,6 +173,7 @@ export class Pool {
     if (!sameWorkspace(m.workspace_binding || (old && this.store.jobRecord(old).workspace_binding),binding))
       throw new CodotError('WORKSPACE_CHANGED','项目目录已变化，请核实目录后新建任务。',409);
     m.workspace_binding = binding;
+    delete m.dispatched_scope; // Rework receives its own physical write scope.
     this.ledger?.validate(p);
     if(p.model!=null && (typeof p.model!=='string'||!p.model.trim()||p.model.length>100 || (p.model!=='native'&&m.to.length>1)))
       throw Error('Choose one explicit model per seat');
@@ -194,10 +195,11 @@ export class Pool {
         this.db.prepare('UPDATE pool_jobs SET request=? WHERE task_id=?').run(JSON.stringify(req),group.build.task_id);
       }
     }
-    if (this.db.prepare('SELECT 1 FROM messages WHERE message_id=?').get(m.message_id)) throw new Error('Duplicate message ID');
+    if (this.db.prepare('SELECT 1 FROM messages WHERE message_id=?').get(m.message_id))
+      throw new CodotError('MESSAGE_ID_CONFLICT','Duplicate message ID',409);
     const reserved=this.db.prepare('INSERT OR IGNORE INTO assignment_requests VALUES(?,?,?,?)')
       .run(m.message_id,id,m.revision,fingerprint);
-    if (!reserved.changes) throw new Error('Message ID reserved for an assignment. Use a different message_id.');
+    if (!reserved.changes) throw new CodotError('MESSAGE_ID_CONFLICT','Message ID reserved for an assignment. Use a different message_id.',409);
     const registered=this.store.projectRoot(m.project_id);
     if (registered && path.relative(registered,m.workspace_root))
       throw new Error('Project workspace changed. Use a new task ID in the registered directory.');
@@ -342,7 +344,8 @@ export class Pool {
       const group = groups.get(task_id);
       const exclude = this.store.reviewExclusions(projected(task),group &&
         {tasks:group.tasks.map(projected),build:projected(group.build)});
-      const candidates = seats.map(a=>a.id).filter(id => !exclude.includes(id) && links.get(id)?.model==='native');
+      const candidates = seats.map(a=>a.id).filter(id => !exclude.includes(id) &&
+        links.get(id)?.model==='native' && !links.get(id).remote);
       const online = candidates.filter(id=>links.get(id)?.connected);
       const reviewers = p.require_review_online ? online : candidates;
       const available = this.store.selectReviewerPool({maxReviewers:6,excludeIds:exclude,links})
@@ -408,7 +411,7 @@ export class Pool {
     const policy = this.store.speed();
     const primary = this.store.getWorkspace().project_id;
     const links=this.store.links?.()||new Map();
-    const nativeReviewers=seats.filter(a=>(links.get(a.id)?.model||'native')==='native');
+    const nativeReviewers=seats.filter(a=>(links.get(a.id)?.model||'native')==='native' && !links.get(a.id)?.remote);
     const graph=plan(this.store,tasks);
     const limits = id => Object.hasOwn(policy.projects,id) ? policy.projects[id] : {min:0,max:6,priority:0};
     const used = new Map();
@@ -597,7 +600,7 @@ export class Pool {
           const combined = mask | option.mask;
           const cost = plan.cost + option.cost;
           if (cost >= (next.get(combined)?.cost ?? Infinity)) continue;
-          next.set(combined, { cost, jobs: [...plan.jobs, { m,p,resLocks,score,match,setReason,...option }] });
+          next.set(combined, { cost, jobs: [...plan.jobs, { m,p,resLocks,score,match,setReason,scope,...option }] });
         }
       }
       if (!next.size) {
@@ -620,7 +623,7 @@ export class Pool {
     }
     const out = [];
     const best = [...plans.values()].sort((a,b) => a.cost - b.cost)[0];
-    for (const { m,p,resLocks,score,match,setReason,chosen,modeLabel } of best.jobs) {
+    for (const { m,p,resLocks,score,match,setReason,chosen,modeLabel,scope } of best.jobs) {
       const learned=learning.get(sampleKey(p)).scores.get(chosen[0].id);
       const bestMatch = chosen.length === 1 ? match(chosen[0]) : 0;
       m.to = chosen.map((a) => a.id);
@@ -633,6 +636,11 @@ export class Pool {
         + ((p.required_tags || []).length ? ` · ${p.required_tags.join(', ')}` : '');
       setReason(detail);
 
+      // Persist the original physical locations together with ASSIGN.
+      // A process may still hold them after a directory link is retargeted.
+      if (scope.length) this.db.prepare(`UPDATE pool_jobs
+        SET request=json_set(request,'$.dispatched_scope',json(?))
+        WHERE task_id=? AND revision=?`).run(JSON.stringify(scope),m.task_id,m.revision);
       const r = this.store.insertMessage(m, 'pool');
       if (r.duplicate) throw new Error('Duplicate dispatch');
       out.push(r);

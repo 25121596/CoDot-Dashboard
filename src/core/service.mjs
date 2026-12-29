@@ -634,10 +634,13 @@ export class CodotService extends EventEmitter {
 
     const current = this.store.getTask(envelope.task_id);
     if(rawEnvelope.message_id!=null) {
-      const prior=this.store.db.prepare('SELECT task_id,project_id,type,sender,revision FROM messages WHERE message_id=?')
+      if(typeof rawEnvelope.message_id!=='string'||!rawEnvelope.message_id.trim())
+        throw new CodotError('INVALID_MESSAGE_ID','Use a nonempty message_id.');
+      const prior=this.store.db.prepare('SELECT task_id,project_id,type,sender,revision,payload_json FROM messages WHERE message_id=?')
         .get(envelope.message_id);
       if(prior && (prior.task_id!==envelope.task_id||prior.project_id!==envelope.project_id||
-          prior.sender!==envelope.from||prior.type!==envelope.type||prior.revision!==envelope.revision))
+          prior.sender!==envelope.from||prior.type!==envelope.type||prior.revision!==envelope.revision||
+          !['ASSIGN','REVIEW'].includes(envelope.type) && !sameDecision(JSON.parse(prior.payload_json),envelope.payload)))
         throw new CodotError('MESSAGE_ID_CONFLICT','This message_id belongs to another event.',409);
     }
     // Keep explicitly addressed clients, but don't rely on a worker knowing
@@ -747,14 +750,20 @@ export class CodotService extends EventEmitter {
     if (envelope.type === 'ASSIGN') {
       if (current && current.revision===envelope.revision) {
         const message=this.store.listMessages({taskId:current.task_id,type:'ASSIGN',limit:1})[0];
-        return {duplicate:true,reason:message?.message_id===envelope.message_id?'DUPLICATE_MESSAGE_ID':'DUPLICATE_REVISION',task:current,message:message?.revision===current.revision?message:null};
+        const known=this.store.db.prepare('SELECT * FROM assignment_requests WHERE message_id=?').get(envelope.message_id);
+        const delivered=message?.message_id===envelope.message_id && sameDecision(message.payload,envelope.payload)
+          && isDeepStrictEqual(message.to,envelope.to);
+        if (known && (known.task_id!==current.task_id || known.revision!==current.revision ||
+            !delivered && known.fingerprint && known.fingerprint!==(creationFingerprint??('raw:'+creationHash(rawEnvelope)))))
+          throw new CodotError('MESSAGE_ID_CONFLICT','This message_id identifies another assignment.',409);
+        return {duplicate:true,reason:known||delivered?'DUPLICATE_MESSAGE_ID':'DUPLICATE_REVISION',task:current,message:message?.revision===current.revision?message:null};
       }
       return this.dispatchPool(envelope,source==='selftest',creationFingerprint??('raw:'+creationHash(rawEnvelope)));
     }
     if(current?.status==='QUEUED' && envelope.type!=='CANCEL')
       throw new CodotError('NOT_ASSIGNED','Task has no active assignment.',409);
-    if (current && ['ACK','RESULT'].includes(envelope.type) && current.assignees.length &&
-        !current.assignees.includes(envelope.from) && current.status!=='CANCELLED')
+    if (current && ['ACK','PROGRESS','RESULT'].includes(envelope.type) && current.assignees.length &&
+        !current.assignees.includes(envelope.from) && !(envelope.type==='PROGRESS' && envelope.from==='relay') && current.status!=='CANCELLED')
       throw new CodotError('NOT_ASSIGNED','Not your assignment.',409);
     const result = this.store.atomic(() => {
       const latest = this.store.getTask(envelope.task_id);

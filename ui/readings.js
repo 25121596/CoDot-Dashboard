@@ -113,13 +113,15 @@ export function verificationHTML({task:t,verification,assignment,recent=[]},esc,
     ${review.notes && review.notes !== review.evidence ? text(review.notes) : ''}` : '尚无独立首验结论';
   const warn = missing ? `<p class="proof-warning">${packet.require_evidence
     ? '缺少必需证据，请补充后再终审。' : '缺少交付证据，请核对后再决定。'}</p>` : '';
-  const parents = packet.parents?.map(p => `${p.project || t.project_id} / ${p.id} · r${p.rev}${p.tracked === false ? ' · 仅排序' : ''}`);
+  const parents = packet.parents?.map(p => `${p.project || t.project_id} / ${p.id} · r${p.rev}${p.tracked === false ? ' · 仅跟踪修订' : ''}`);
+  const final = packet.commander_review;
+  const decision = [...new Set([final?.evidence,final?.notes || t.last_review_notes].filter(Boolean))].map(text).join('');
   return section('执行与用量',execution)
     + section('验收条件'+(packet.require_evidence ? ' · 必须有证据' : ''),list(packet.acceptance ?? t.acceptance))
     + (parents?.length ? section('依赖版本',list(parents)) : '')
     + section('交付证据与产物',warn+text(evidence)+(artifacts?.length ? list(artifacts) : ''))
     + section('执行者原始风险',text(risks))
     + section('独立首验',verdict)
-    + (t.last_review_by === 'commander' ? section('指挥端决定',esc(t.last_review_verdict)+text(t.last_review_notes)) : '')
+    + (t.last_review_by === 'commander' ? section('指挥端决定',esc(t.last_review_verdict)+decision) : '')
     + (t.risks && t.risks !== risks && ['BLOCKED','CANCELLED'].includes(t.status) ? section('当前阻塞或终止原因',text(t.risks)) : '');
 }

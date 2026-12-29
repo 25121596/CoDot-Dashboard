@@ -5,6 +5,7 @@ const STATUS_LABELS = {
   ASSIGNED: '等待接单',
   RUNNING: '已接单或有进度',
   WAITING_TEAM: '已交付，等待同组',
+  STOPPING: '等待停写确认',
   DISPATCHING: '派工中',
   ROUTING: '纯透传路由',
   REVIEWING: '验收中',
@@ -36,7 +37,7 @@ const updates = createRefreshQueue(() => {
   if (!document.hidden && token) refreshQuietly();
 });
 const projectQuery = () => projectFilter ? '?project_id=' + encodeURIComponent(projectFilter) : '';
-async function fetchDashboard() {
+async function fetchDashboard(cursors = historyCursors) {
   // A user action can supersede a pending view immediately. SSE updates wait for
   // the active request to finish and merge into one trailing snapshot.
   loading?.abort();
@@ -46,7 +47,7 @@ async function fetchDashboard() {
     const query = new URLSearchParams(projectQuery());
     const view = updateFlow.view();
     query.set('view', view);
-    if (view === 'classic' && historyCursors.at(-1)) query.set('cursor',historyCursors.at(-1));
+    if (view === 'classic' && cursors.at(-1)) query.set('cursor',cursors.at(-1));
     const signal = AbortSignal.any([request.signal, AbortSignal.timeout(15000)]);
     const next = await api('GET', '/api/state' + (query.size ? '?' + query : ''), undefined, signal);
     if (loading !== request) return false;
@@ -55,6 +56,10 @@ async function fetchDashboard() {
       historyCursors = [null];
       sessionStorage.removeItem('codot_project');
       return fetchDashboard();
+    }
+    if (view === 'classic' && cursors !== historyCursors) {
+      historyCursors = cursors;
+      expandedDone = true;
     }
     state = next;
     updateFlow(next);
@@ -84,6 +89,7 @@ async function selectProject(id) {
 
 let eventSource = null;
 let activeTaskId = null;
+let activeRevision = null;
 
 const $ = (id) => document.getElementById(id);
 
@@ -145,7 +151,7 @@ async function api(method, path, body, signal) {
   }
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
-    throw new Error(data.message || `HTTP ${res.status}`);
+    throw Object.assign(new Error(data.message || `HTTP ${res.status}`),{code:data.error,status:res.status});
   }
   return data;
 }
@@ -214,10 +220,10 @@ function connectSse() {
   };
 }
 
-async function refreshQuietly() {
+async function refreshQuietly(cursors) {
   try {
     const last = state;
-    if (!await fetchDashboard()) return;
+    if (!await fetchDashboard(Array.isArray(cursors) ? cursors : undefined)) return;
     $('auth-gate').classList.add('hidden');
     render();
     if (activeTaskId && state.latest_seq !== last?.latest_seq) renderTaskDetail(activeTaskId);
@@ -265,15 +271,11 @@ $('history-clear').onclick=()=>{
 $('history-restore').onclick=()=>{state.tasks.forEach(t=>hiddenDone.delete(doneKey(t)));saveHistory();};
 $('history-next').onclick=()=>{
   if(!state.history?.next_cursor || loading)return;
-  historyCursors.push(state.history.next_cursor);
-  expandedDone=true;
-  refreshQuietly();
+  refreshQuietly([...historyCursors,state.history.next_cursor]);
 };
 $('history-prev').onclick=()=>{
   if(historyCursors.length<2 || loading)return;
-  historyCursors.pop();
-  expandedDone=true;
-  refreshQuietly();
+  refreshQuietly(historyCursors.slice(0,-1));
 };
 
 function render() {
@@ -492,7 +494,7 @@ function render() {
               const statusBadgeLabel = isAwaitingEv ? '待证据' : t.status==='RUNNING'
                 ? taskStage(t.task_id,seats) : (STATUS_LABELS[t.status] || t.status);
               return `
-                <article class="task-card ${hasConflict ? 'conflict' : ''}" data-task-id="${esc(t.task_id)}">
+                <article class="task-card ${hasConflict ? 'conflict' : ''}" data-task-id="${esc(t.task_id)}" data-revision="${esc(t.revision)}">
                   <div class="task-meta">
                     <span class="task-id">${esc(t.project_id)} · ${esc(t.task_id)} · r${t.revision}</span>
                     <span class="badge badge-${esc(statusBadgeClass)}">${esc(statusBadgeLabel)}</span>
@@ -529,7 +531,7 @@ function render() {
           const summary = m.summary || p.title || p.evidence || p.notes || p.reason || p.risks || p.objective || '';
           const timeStr = fmtLocalTime(m.timestamp);
           return `
-            <div class="feed-item" data-task-id="${esc(m.task_id)}">
+            <div class="feed-item" data-task-id="${esc(m.task_id)}" data-revision="${esc(m.revision)}">
               <div class="feed-head">
                 <div>
                   <span class="badge badge-${esc(m.type)}">${esc(m.type)}</span>
@@ -738,8 +740,9 @@ async function refreshCodexUsage() {
 
 $('btn-refresh-usage-modal').onclick = () => refreshCodexUsage();
 
-function openTaskDetail(taskId) {
+function openTaskDetail(taskId,revision=null) {
   activeTaskId = taskId;
+  activeRevision = revision;
   $('detail-title').textContent = taskId;
   $('detail-body').textContent = '正在加载…';
   $('detail-actions').replaceChildren();
@@ -750,20 +753,25 @@ function openTaskDetail(taskId) {
 async function renderTaskDetail(taskId) {
   const project=state?.selected_project;
   const seq=state?.latest_seq;
+  const revision=activeRevision;
+  const current=()=>activeTaskId===taskId && activeRevision===revision &&
+    project===state?.selected_project && seq===state?.latest_seq;
   let detail;
   try {
-    detail=await api('POST','/api/detail',{task_id:taskId,...(project ? {project_id:project} : {})});
+    detail=await api('POST','/api/detail',{task_id:taskId,revision:revision ?? undefined,...(project ? {project_id:project} : {})});
   } catch(err) {
-    if(activeTaskId===taskId && project===state?.selected_project && seq===state?.latest_seq){
-      $('detail-body').textContent='暂时无法读取任务详情 · '+err.message;
-      $('detail-actions').innerHTML='<button id="detail-retry" class="btn">重新加载</button>';
-      $('detail-retry').onclick=()=>openTaskDetail(taskId);
+    if(current()){
+      const stale=err.code==='STALE_REVISION' || (revision && err.status===409);
+      $('detail-body').textContent=stale ? '任务修订已变化。请核对最新修订后再操作。' : '暂时无法读取任务详情 · '+err.message;
+      $('detail-actions').innerHTML='<button id="detail-retry" class="btn">'+(stale?'查看最新修订':'重新加载')+'</button>';
+      $('detail-retry').onclick=()=>openTaskDetail(taskId,stale ? null : revision);
     }
     return;
   }
-  if(activeTaskId!==taskId || state?.selected_project!==project || seq!==state?.latest_seq)return;
+  if(!current())return;
   const t = detail?.task;
   if (!t) return;
+  activeRevision=t.revision;
   $('detail-title').textContent = `${t.task_id} · r${t.revision} — ${t.title}`;
 
   const taskMsgs = (detail?.recent||state?.messages || []).filter((m) => m.task_id === taskId);
@@ -1076,7 +1084,7 @@ document.addEventListener('click', (e) => {
   }
   const taskCard = e.target.closest?.('[data-task-id]');
   if (taskCard) {
-    openTaskDetail(taskCard.getAttribute('data-task-id'));
+    openTaskDetail(taskCard.getAttribute('data-task-id'),Number(taskCard.getAttribute('data-revision')) || null);
   }
 });
 

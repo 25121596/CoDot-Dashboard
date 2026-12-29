@@ -28,7 +28,7 @@ function locate(root,name,output,p) {
   const physical=path.join(parent,path.basename(file));
   for(const target of new Set([file,physical])){
     const matches=x=>/[?*]/.test(x)
-      ? path.matchesGlob(path.relative(real,target),path.normalize(x))
+      ? path.matchesGlob(normalize(path.relative(real,target)),normalize(x))
       : within(path.resolve(real,x),target);
     if((p.forbidden_paths||[]).some(matches) || (output && !p.allowed_paths?.some(matches)))
       throw Error('Evidence outside allowed scope: '+name);

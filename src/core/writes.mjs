@@ -82,6 +82,10 @@ function physicalPrefix(file, cache) {
 
 export function writeScope(task, cache = new Map()) {
   const unique = new Map();
+  // Also protect the file behind a concrete name if another workspace uses
+  // a hard link. Keep the path lock when the file is removed or replaced.
+  const remember = entry => unique.set(JSON.stringify([entry.normalized,entry.file_id]),entry);
+  for (const entry of task.dispatched_scope || []) remember(entry);
   const names = [...(task.track_outputs || []), ...(task.allowed_paths || [])];
   // A running process can keep the original directory open if its alias
   // changes. Hold both names until the writer has actually stopped.
@@ -93,10 +97,25 @@ export function writeScope(task, cache = new Map()) {
       const prefix = api.resolve(root, parts.slice(0,pattern < 0 ? parts.length : pattern).join(api.sep));
       const real = api === path ? physicalPrefix(prefix,cache) : prefix;
       const normalized = normalizeScopePath(pattern < 0 ? real : api.join(real,parts.slice(pattern).join(api.sep)));
-      if (!unique.has(normalized)) unique.set(normalized, { path: name, normalized });
+      const entry = {path:name,normalized};
+      if (pattern < 0 && api === path) {
+        const key = 'file:'+real;
+        if (!cache.has(key)) {
+          let id;
+          try {
+            const stat = fs.statSync(real,{bigint:true,throwIfNoEntry:false});
+            if (stat?.isFile() && stat.ino) id = String(stat.dev)+':'+stat.ino;
+          } catch { /* Path locks still apply to inaccessible files. */ }
+          cache.set(key,id);
+        }
+        if (cache.get(key)) entry.file_id=cache.get(key);
+      }
+      remember(entry);
     }
   }
   return [...unique.values()];
 }
 
-export const scopesOverlap = (a,b) => a.some(x => b.some(y => normalizedOverlap(x.normalized,y.normalized)));
+export const entriesOverlap = (a,b) =>
+  (!!a.file_id && a.file_id === b.file_id) || normalizedOverlap(a.normalized,b.normalized);
+export const scopesOverlap = (a,b) => a.some(x => b.some(y => entriesOverlap(x,y)));

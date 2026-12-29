@@ -18,6 +18,11 @@ if ($nodeVer -notmatch '^v(\d+)\.(\d+)' -or ([int]$Matches[1] -lt 22) -or (([int
   throw "Node.js >= 22.13 is required (detected $nodeVer). Install Node.js 24 LTS: https://nodejs.org/"
 }
 
+& node --no-warnings -e "try{require('node:sqlite')}catch{process.exit(1)}"
+if ($LASTEXITCODE -ne 0) {
+  throw "CoDot requires a Node.js runtime with node:sqlite enabled. Check NODE_OPTIONS and the active Node.js installation."
+}
+
 $release = Invoke-RestMethod "https://api.github.com/repos/$Repo/releases/latest"
 $asset = $release.assets | Where-Object { $_.name -like "*universal.zip" } | Select-Object -First 1
 if (-not $asset) {

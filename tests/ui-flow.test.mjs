@@ -39,7 +39,7 @@ test('reconnecting the dashboard synchronizes even if a mode change did not adva
     updates:{request(){reads++}},document:{hidden:false},
     $:()=>({classList:{add(){},remove(){}}}),showSyncWarning(){},
   });
-  vm.runInContext(source.slice(source.indexOf('function connectSse()'),source.indexOf('async function refreshQuietly()'))+'connectSse();',ctx);
+  vm.runInContext(source.slice(source.indexOf('function connectSse()'),source.indexOf('async function refreshQuietly('))+'connectSse();',ctx);
   const stream=ctx.eventSource;
   stream.emit('ready',{latest_seq:30});
   assert.equal(reads,0);

@@ -49,7 +49,7 @@ async function reasoning(action,{model,text,timeout_seconds=90,allow_remote}) {
     }
     body.options={num_predict:4096};
   } else body.max_tokens=4096;
-  const r=await postCompletion({...profile,model},headers,body,signal,true);
+  const r=await postCompletion({...profile,model},headers,body,signal);
   const input=r.usage?.prompt_tokens??r.prompt_eval_count;
   const output=r.usage?.completion_tokens??r.eval_count;
   const tokens=r.usage?.total_tokens??(Number.isSafeInteger(input)&&Number.isSafeInteger(output)?input+output:null);
