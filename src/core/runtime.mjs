@@ -111,6 +111,7 @@ export class Runtime {
     }
     if(!reply.enabled||sleep)return reply;
     if(task) {
+      this.store.assertWorkspace(task);
       if (task.assignees.length>1 && this.store.hasResult(task,seat)) {
         reply.waiting_for_team={task_id:task.task_id,revision:task.revision};
         return reply;

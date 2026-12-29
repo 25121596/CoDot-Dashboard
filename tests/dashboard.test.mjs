@@ -30,6 +30,24 @@ function env(t) {
   return {s,d,create,send,pending,root,sessionsDir,config};
 }
 
+test('local calendar days remain distinct across a daylight-saving fall back',t=>{
+  const {s,sessionsDir}=env(t);
+  const old=process.env.TZ;
+  process.env.TZ='America/Los_Angeles';
+  t.after(()=>{if(old===undefined)delete process.env.TZ;else process.env.TZ=old});
+  const now=Date.parse('2026-11-01T23:30:00-08:00');
+  t.mock.method(Date,'now',()=>now);
+  fs.mkdirSync(sessionsDir);
+  const log=path.join(sessionsDir,'calendar.jsonl');
+  for (const [timestamp,total_tokens] of [['2026-10-26T12:00:00-07:00',100],['2026-11-01T12:00:00-08:00',200]])
+    fs.appendFileSync(log,JSON.stringify({type:'token_usage_record',timestamp,payload:{usage:{total_tokens}}})+'\n');
+  fs.utimesSync(log,new Date(now),new Date(now));
+  const usage=s.getCodexUsage({force:true});
+  assert.equal(new Set(usage.by_day.map(x=>x.day)).size,7);
+  assert.equal(usage.last_7d.total_tokens,300);
+  assert.equal(usage.by_day.reduce((n,x)=>n+x.total_tokens,0),300);
+});
+
 test('seat summaries require independent receipts for connection, acceptance, execution and claim',async t=>{
   const {s,d,create,send}=env(t);
   const counts=()=>{

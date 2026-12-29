@@ -67,6 +67,32 @@ async function localModel(t,reply) {
   return {url,calls};
 }
 
+for (const stage of ['/api/tags','/api/chat']) test('R1 cancellation during '+stage+' releases only its own stopped writer',async t=>{
+  const {dir,service:s,store}=makeEnv();
+  t.after(()=>{store.close();fs.rmSync(dir,{recursive:true,force:true})});
+  const agent='worker-2',model='deepseek-r1:1.5b';
+  const {url,calls}=await localModel(t,route=>{
+    if(route===stage)s.cancelTask('A');
+    return route==='/api/tags'?{models:[{name:model}]}:{model,message:{content:'late answer'}};
+  });
+  const profile=path.join(dir,'profile.json');
+  fs.writeFileSync(profile,JSON.stringify({model,endpoint:url+'/api/chat',protocol:'ollama',max_tokens:200}));
+  const api=async(method,route,args)=>{
+    if(route==='/api/pulse')return s.runtime.pulse(args);
+    if(route==='/api/messages')return s.sendMessage(args,'runner');
+    if(route==='/api/confirm_stopped')return s.confirmStopped(args,'runner');
+    throw Error('Unexpected route '+route);
+  };
+  s.createTask(job('A',agent,{model,resource_locks:['gpu']}));
+  await runWorker(api,{agent,profile,once:true});
+  assert.equal(store.getTask('A').status,'CANCELLED');
+  assert.deepEqual(calls.map(c=>c.path),stage==='/api/tags'?['/api/tags']:['/api/tags','/api/chat']);
+  assert.deepEqual(s.pendingStops(),[]);
+  assert.equal(store.listMessages({type:'STOPPED'}).length,1);
+  assert.equal(store.listMessages({type:'RESULT'}).length,0);
+  assert.equal(store.listMessages({type:'BLOCKED'}).length,0);
+});
+
 test('the standalone worker preserves literal think tags from a generic model',async t=>{
   const dir=fs.mkdtempSync(path.join(os.tmpdir(),'codot-worker-'));
   t.after(()=>fs.rmSync(dir,{recursive:true,force:true,maxRetries:3}));

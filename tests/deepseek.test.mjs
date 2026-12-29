@@ -1,6 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {execFile} from 'node:child_process';
+import {execFile,spawn} from 'node:child_process';
+import {once} from 'node:events';
+import {createInterface} from 'node:readline';
 import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
@@ -82,9 +84,12 @@ test('MCP recovers an asynchronous DSH answer after restart through data directo
   if(process.platform==='win32')aliases.push(path.join(dir,'DATA'));
   for(const name of aliases)assert.deepEqual(await rpc(name,'status',lookup),answer);
   assert.deepEqual(await rpc(path.join(dir,'other'),'status',lookup),{...lookup,status:'unknown_task'});
-  const [health,send,...reads]=calls;
-  assert.equal(health.path,'/api/health');
-  assert.equal(health.auth,'Bearer synthetic-relay-token');
+  const [initial,preflight,send,...reads]=calls;
+  for (const health of [initial,preflight]) {
+    assert.equal(health.path,'/api/health');
+    assert.equal(health.auth,'Bearer synthetic-relay-token');
+    assert.equal(health.body,null);
+  }
   assert.equal(send.body.params.name,'dsh_send_message');
   assert.deepEqual(send.body.params.arguments,{task_id:id,text:dsh.text});
   assert.equal(reads.length,aliases.length+1);
@@ -95,6 +100,51 @@ test('MCP recovers an asynchronous DSH answer after restart through data directo
   for(const read of reads)assert.equal(read.body.params.name,'dsh_status');
   for(const read of reads.slice(0,-1))assert.deepEqual(read.body.params.arguments,{task_id:id});
   assert.notEqual(reads.at(-1).body.params.arguments.task_id,id);
+});
+
+test('pausing while resolving a local tag prevents subsequent delivery',async t=>{
+  let enabled=true;
+  const {url,calls}=await listen(t,()=>{
+    enabled=false;
+    return {models:[{name:r1.model}]};
+  });
+  env(t,'CODOT_R1_ENDPOINT',url+'/api/chat');
+  await assert.rejects(deepseek('ask',r1,config,()=>({codot_enabled:enabled})),/OFF/);
+  assert.deepEqual(calls.map(c=>c.path),['/api/tags']);
+});
+
+test('MCP cancellation during tag discovery stops the request and leaves the channel open',{timeout:15000},async t=>{
+  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'codot-cancel-'));
+  t.after(()=>fs.rmSync(dir,{recursive:true,force:true,maxRetries:3}));
+  const arrived=Promise.withResolvers();
+  const paths=[];
+  const server=http.createServer((req,res)=>{
+    paths.push(req.url);
+    if (req.url==='/api/tags')return arrived.resolve(res);
+    res.end(JSON.stringify({codot_enabled:true}));
+  });
+  server.listen(0,'127.0.0.1');
+  await once(server,'listening');
+  t.after(()=>{server.closeAllConnections();server.close()});
+  const port=String(server.address().port);
+  const entry=path.resolve(import.meta.dirname,'../src/cli.mjs');
+  const child=spawn(process.execPath,[entry,'mcp'],{cwd:dir,windowsHide:true,env:{
+    HOME:dir,USERPROFILE:dir,CODEX_HOME:dir,LOCALAPPDATA:dir,APPDATA:dir,CODOT_DATA_DIR:dir,
+    CODOT_PORT:port,CODOT_R1_ENDPOINT:'http://127.0.0.1:'+port+'/api/chat'}});
+  const ended=once(child,'close');
+  t.after(()=>child.kill());
+  const lines=createInterface({input:child.stdout})[Symbol.asyncIterator]();
+  const send=frame=>child.stdin.write(JSON.stringify({jsonrpc:'2.0',...frame})+'\n');
+  send({id:10,method:'tools/call',params:{name:'codot_deepseek_ask',arguments:r1}});
+  const tags=await arrived.promise;
+  send({method:'notifications/cancelled',params:{requestId:10}});
+  send({id:11,method:'ping'});
+  assert.equal(JSON.parse((await lines.next()).value).id,11);
+  tags.end(JSON.stringify({models:[{name:r1.model}]}));
+  child.stdin.end();
+  assert.equal((await ended)[0],0);
+  assert.ok((await lines.next()).done);
+  assert.deepEqual(paths,['/api/health','/api/tags']);
 });
 
 test('DSH uses a stable ID and reads a late answer without resending or exposing bridge history',async t=>{

@@ -172,10 +172,13 @@ export class CodexUsageScanner {
       this.saveCache();
     }
 
-    const todayKey = localDayKey(new Date(now));
+    const localDate = new Date(now);
+    const todayKey = localDayKey(localDate);
     const last7Keys = new Set();
-    for (let i = 0; i < 7; i++) {
-      last7Keys.add(localDayKey(new Date(now - i * DAY_MS)));
+    // A local day can contain 23 or 25 hours. Use calendar dates for both
+    // the aggregate and chart, including days around the DST transition.
+    for (let i = 6; i >= 0; i--) {
+      last7Keys.add(localDayKey(new Date(localDate.getFullYear(),localDate.getMonth(),localDate.getDate()-i,12)));
     }
 
     const today = emptyTotals();
@@ -214,11 +217,7 @@ export class CodexUsageScanner {
     }
 
     // Emit exact 7 calendar days ending at todayKey so the chart always matches last_7d.
-    const byDay = [];
-    for (let i = 6; i >= 0; i--) {
-      const k = localDayKey(new Date(now - i * DAY_MS));
-      byDay.push({ day: k, ...(dayMap.get(k) || emptyTotals()) });
-    }
+    const byDay = Array.from(last7Keys,day=>({day,...(dayMap.get(day)||emptyTotals())}));
 
     const byModel = [...modelMap.entries()]
       .map(([model, totals]) => ({ model, ...totals }))

@@ -3,7 +3,7 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { StopHolds } from './stops.mjs';
 import { CodotError } from './errors.mjs';
-import { entriesOverlap, writeScope } from './writes.mjs';
+import { entriesOverlap, sameWorkspace, workspaceIdentity, writeScope } from './writes.mjs';
 
 export { normalizeScopePath, pathsOverlap } from './writes.mjs';
 
@@ -285,6 +285,14 @@ export class CodotStore {
   jobRecord({task_id,revision}) {
     const row = this.jobRequest.get(task_id,revision);
     return row ? JSON.parse(row.request) : {};
+  }
+
+  assertWorkspace(task) {
+    // A registry entry may keep the same spelling after a folder is replaced.
+    // Legacy jobs without a binding retain their original path checks.
+    const bound=this.jobRecord(task).workspace_binding;
+    if (bound && !sameWorkspace(bound,workspaceIdentity(task.workspace_root)))
+      throw new CodotError('WORKSPACE_CHANGED','项目目录已变化，请恢复原目录或核实后新建任务。',409);
   }
 
   writeDeclaration(task) {

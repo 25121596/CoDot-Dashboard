@@ -638,9 +638,16 @@ export class CodotService extends EventEmitter {
         throw new CodotError('INVALID_MESSAGE_ID','Use a nonempty message_id.');
       const prior=this.store.db.prepare('SELECT task_id,project_id,type,sender,revision,payload_json FROM messages WHERE message_id=?')
         .get(envelope.message_id);
+      const previousPayload=prior && JSON.parse(prior.payload_json);
+      // The service annotates cancellations after finding the affected seats.
+      // A retry must be compared to what the caller actually submitted.
+      if (envelope.type==='CANCEL') {
+        if(previousPayload)delete previousPayload.stop_required;
+        delete envelope.payload.stop_required;
+      }
       if(prior && (prior.task_id!==envelope.task_id||prior.project_id!==envelope.project_id||
           prior.sender!==envelope.from||prior.type!==envelope.type||prior.revision!==envelope.revision||
-          !['ASSIGN','REVIEW'].includes(envelope.type) && !sameDecision(JSON.parse(prior.payload_json),envelope.payload)))
+          !['ASSIGN','REVIEW'].includes(envelope.type) && !sameDecision(previousPayload,envelope.payload)))
         throw new CodotError('MESSAGE_ID_CONFLICT','This message_id belongs to another event.',409);
     }
     // Keep explicitly addressed clients, but don't rely on a worker knowing
@@ -737,6 +744,9 @@ export class CodotService extends EventEmitter {
     if (envelope.type === 'BLOCKED' && envelope.payload.block_kind != null &&
         !['ERROR','AWAITING_EVIDENCE'].includes(envelope.payload.block_kind))
       throw new CodotError('INVALID_BLOCK_KIND','Expected ERROR or AWAITING_EVIDENCE.');
+    if (current && !['CANCELLED','DONE'].includes(current.status) &&
+        (['ACK','PROGRESS','RESULT'].includes(envelope.type) ||
+         envelope.type==='REVIEW' && envelope.payload.verdict==='PASS')) this.store.assertWorkspace(current);
     if (current && (['ACK','RESULT'].includes(envelope.type) ||
         envelope.type==='PROGRESS' && envelope.payload.model!=null)) {
       const model=this.ledger.assigned(current.task_id,current.revision)?.model;

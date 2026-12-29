@@ -345,6 +345,7 @@ async function cliReport() {
     from: flags.from || 'worker-2',
     to: String(flags.to || 'commander,relay').split(','),
     payload: {
+      model: flags.model,
       status: flags.status || 'DONE',
       evidence: flags.evidence || '',
       risks: flags.risks || '',
@@ -430,16 +431,21 @@ async function cliUsage() {
     return;
   }
   const fmt = (n) => Number(n || 0).toLocaleString();
-  console.log(`Today tokens:     ${fmt(res.today?.total_tokens)} (in=${fmt(res.today?.input_tokens)}, cached=${fmt(res.today?.cached_input_tokens)}, out=${fmt(res.today?.output_tokens)}, reasoning=${fmt(res.today?.reasoning_output_tokens)})`);
-  console.log(`Last 7d tokens:   ${fmt(res.last_7d?.total_tokens)}`);
+  console.log('Source: local Codex session logs (all sessions)');
+  console.log(res.today?.calls ? `Today tokens:     ${fmt(res.today.total_tokens)} (in=${fmt(res.today.input_tokens)}, cached=${fmt(res.today.cached_input_tokens)}, out=${fmt(res.today.output_tokens)}, reasoning=${fmt(res.today.reasoning_output_tokens)})`
+    : 'Today tokens:     not sampled');
+  console.log(`Last 7d tokens:   ${res.last_7d?.calls ? fmt(res.last_7d.total_tokens) : 'not sampled'}`);
   if (res.codot_on_delta_tokens !== null && res.codot_on_delta_tokens !== undefined) {
-    console.log(`CoDot ON delta:   +${fmt(res.codot_on_delta_tokens)} tokens`);
+    console.log(`All sessions since CoDot ON: +${fmt(res.codot_on_delta_tokens)} tokens`);
   }
-  if (res.rate_limits?.primary) {
-    console.log(`5h quota used:    ${res.rate_limits.primary.used_percent}%`);
-  }
-  if (res.rate_limits?.secondary) {
-    console.log(`7d quota used:    ${res.rate_limits.secondary.used_percent}%`);
+  if (res.rate_limits_updated_at) console.log('Quota sample: '+res.rate_limits_updated_at);
+  for (const key of ['primary','secondary']) {
+    const window=res.rate_limits?.[key];
+    if(!window) continue;
+    const m=window.window_minutes;
+    const duration=!m?'unknown window':m%1440===0?m/1440+'d':m%60===0?m/60+'h':m+'m';
+    const reading=window.expired?'expired':Number.isFinite(window.used_percent)?window.used_percent+'%':'not sampled';
+    console.log(`${key} (${duration}) quota used: ${reading}`);
   }
 }
 
@@ -514,7 +520,7 @@ function parseFlags(argv) {
       'reviewer','paths','deliverables','acceptance','dependency-mode','resource-locks','track-inputs',
       'track-outputs','model','allow-remote',...switches],
     review:[...common,'from','verdict','request-seq','review-seq','evidence','notes'],
-    report:[...common,'from','type','to','status','evidence','risks','artifacts'],
+    report:[...common,'from','type','to','status','model','evidence','risks','artifacts'],
     'confirm-stopped':[...common,'seat','from','stopped'],
     'pending-stops':['data-dir','port','project'],
     preview:['data-dir','port','file'],
@@ -578,6 +584,7 @@ Usage:
       [--track-inputs FILES] [--track-outputs FILES] [--resource-locks NAMES] [--require-evidence]
       [--require-online] [--require-review-online]  Use =false to override a project default
   codot report --task TASK-001 --rev 1 --type RESULT --from worker-2 --evidence "..." [--to commander,relay]
+      [--model EXACT_ID]  Required for ACK and RESULT on dedicated model assignments
   codot review --task TASK-001 --revision 1 --verdict PASS|REWORK|ESCALATE [--from commander] [--review-seq N]
   codot next [--after-seq N] [--wait] [--task TASK-001] [--types RESULT,REVIEW]
   codot heartbeat --agent worker-2 --scope other|codot|idle|blocked --activity "..." [--project name]

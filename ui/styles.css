@@ -606,6 +606,7 @@ code {
 .task-card.conflict { border-color: rgba(248, 81, 73, 0.7); }
 .task-meta {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: 6px;
@@ -613,10 +614,12 @@ code {
 }
 .task-id {
   font-family: var(--mono);
+  overflow-wrap:anywhere;
   font-size: 11px;
   color: var(--blue);
   font-weight: 600;
 }
+.task-meta .badge {white-space:nowrap}
 .task-title {
   font-size: 12px;
   font-weight: 600;

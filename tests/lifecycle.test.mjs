@@ -38,6 +38,27 @@ function fixture(t) {
   return {dir,root,other,config,create,send,first,final,close,reopen,...reopen()};
 }
 
+test('CLI reports local usage scope and sampled durations without fresh percentages for expired windows',async t=>{
+  const {service,dir,config,root}=fixture(t);
+  const server=createCodotServer(config,service);
+  server.listen(0,'127.0.0.1');
+  await once(server,'listening');
+  t.after(()=>{server.closeAllConnections();server.close()});
+  const logs=path.join(dir,'empty');
+  fs.mkdirSync(logs,{recursive:true});
+  fs.writeFileSync(path.join(logs,'usage.jsonl'),JSON.stringify({timestamp:new Date().toISOString(),type:'event_msg',
+    payload:{type:'token_count',rate_limits:{primary:{window_minutes:90,used_percent:23.5},
+      secondary:{window_minutes:1440,used_percent:88,resets_at:1}}}})+'\n');
+  const {stdout}=await promisify(execFile)(process.execPath,[fileURLToPath(new URL('../src/cli.mjs',import.meta.url)),'usage'],
+    {cwd:root,windowsHide:true,timeout:10000,env:{...process.env,HOME:dir,USERPROFILE:dir,CODEX_HOME:dir,
+      CODOT_DATA_DIR:config.dataDir,CODOT_PORT:String(server.address().port),CODOT_TOKEN:config.token}});
+  assert.match(stdout,/all sessions/);
+  assert.match(stdout,/Today tokens:\s+not sampled/);
+  assert.match(stdout,/primary \(90m\) quota used: 23.5%/);
+  assert.match(stdout,/secondary \(1d\) quota used: expired/);
+  assert.doesNotMatch(stdout,/5h quota|7d quota|0%/);
+});
+
 test('CLI assigns the explicit project, rejects unknown options and wakes commander once per milestone',async t=>{
   const {service,store,dir,config,root,other}=fixture(t);
   const server=createCodotServer(config,service);
@@ -85,6 +106,15 @@ test('CLI assigns the explicit project, rejects unknown options and wakes comman
     assert.throws(()=>service.submitReview('B',{revision:0,verdict:'PASS'}),/positive integer/);
     assert.equal(store.getTask('B').status,'PENDING_FINAL');
     assert.equal((await cli(...approve,'--rev','1')).task.status,'DONE');
+    const model='deepseek-r1:1.5b';
+    service.runtime.pulse({seat:'worker-4',model});
+    await cli('assign','--task','C','--project','two','--objective','model test','--to','worker-4','--model',model);
+    for (const type of ['ACK','RESULT']) {
+      const args=['report','--task','C','--from','worker-4','--type',type,'--rev','1'];
+      await assert.rejects(cli(...args,'--model','other'),/exact model/);
+      assert.equal((await cli(...args,'--model',model)).message.payload.model,model);
+    }
+    assert.equal(store.getTask('C').status,'PENDING_REVIEW');
   } finally {
     server.closeAllConnections();
     await new Promise(resolve=>server.close(resolve));
@@ -170,6 +200,21 @@ test('raw assignment retries and result receipts cannot change the content of a 
   assert.equal(service.sendMessage(result).duplicate,true);
   assert.throws(()=>service.sendMessage({...result,payload:{evidence:'replacement'}}),{code:'MESSAGE_ID_CONFLICT'});
   assert.equal(store.listMessages({type:'RESULT'}).length,1);
+});
+
+test('a retried cancellation matches the caller payload before and after stop confirmation',t=>{
+  const {service,store,create,send}=fixture(t);
+  create('A');send('A',{},'ACK');
+  const cancel={task_id:'A',revision:1,type:'CANCEL',message_id:'stop-1',from:'commander',
+    to:['worker-2'],payload:{reason:'stopping'}};
+  const receipt=service.sendMessage(cancel);
+  assert.deepEqual(receipt.message.payload.stop_required,['worker-2']);
+  assert.equal(service.sendMessage(cancel).duplicate,true);
+  service.confirmStopped({task_id:'A',revision:1,seat:'worker-2',from:'worker-2',stopped:true});
+  assert.equal(service.sendMessage(cancel).message.seq,receipt.message.seq);
+  assert.throws(()=>service.sendMessage({...cancel,payload:{reason:'different'}}),{code:'MESSAGE_ID_CONFLICT'});
+  assert.equal(store.listMessages({type:'CANCEL'}).length,1);
+  assert.deepEqual(service.pendingStops(),[]);
 });
 
 test('an upgraded legacy queue reserves message IDs before accepting new traffic',t=>{

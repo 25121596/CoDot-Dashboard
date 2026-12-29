@@ -144,7 +144,7 @@ export class Ledger {
     const inputs=fingerprint(root,p.track_inputs||[],p,context);
     const signature=p.cache_key?key([m.project_id,root,p.cache_key,p.objective,p.inputs,p.acceptance,p.model,
       p.effort,p.deliverables,inputs,p.track_outputs,parents,p.kind,p.prepare_for,p.precheck_of,
-      p.integrates,p.depends_on]):null;
+      p.integrates,p.depends_on,m.workspace_binding]):null;
     const previous=signature&&this.db.prepare(`SELECT e.id,e.rev FROM evidence_ledger e
       JOIN tasks t ON t.task_id=e.id AND t.revision=e.rev AND t.status='DONE'
       WHERE e.signature=? AND e.approved=1 ORDER BY e.rowid DESC LIMIT 1`).get(signature);
@@ -169,6 +169,7 @@ export class Ledger {
     try {
       const t=this.store.getTask(id),m=entry.manifest;
       if(t?.revision!==rev||['CANCELLED','BLOCKED'].includes(t.status))throw Error('Superseded or unavailable: '+id);
+      this.store.assertWorkspace(t);
       const p=this.assigned(id,rev);
       for(const parent of m.parents){
         const task=this.db.prepare('SELECT project_id,revision,status FROM tasks WHERE task_id=?').get(parent.id);
@@ -243,6 +244,7 @@ export class Ledger {
         throw Error('Will not overwrite changed output: '+name);
       return {name,file,source,exists};
     });
+    this.store.assertWorkspace(t);
     for(const {file,source,exists} of files)if(!exists)fs.copyFileSync(source,file,fs.constants.COPYFILE_EXCL);
     return {artifacts:files.map(x=>x.name),evidence:'Reused verified output '+old.id+' r'+old.rev,
       executor:'cache',...(p.model ? {model:p.model} : {})};
