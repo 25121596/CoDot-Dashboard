@@ -59,7 +59,7 @@ async function main() {
       return console.log(JSON.stringify(await apiCall('POST','/api/pending_stops',{project_id:flags.project}),null,2));
     case 'confirm-stopped':
       return console.log(JSON.stringify(await apiCall('POST','/api/confirm_stopped',{
-        task_id:flags.task,revision:Number(flags.rev),seat:flags.seat,from:flags.from,
+        task_id:flags.task,revision:Number(flags.revision),seat:flags.seat,from:flags.from,message_id:flags['message-id'],
         project_id:flags.project,stopped:flags.stopped===true||flags.stopped==='true',
       }),null,2));
     case 'brief':
@@ -322,6 +322,7 @@ async function cliAssign() {
     require_evidence: flags['require-evidence'],
     require_online: flags['require-online'],
     require_review_online: flags['require-review-online'],
+    model:flags.model,allow_remote:flags['allow-remote'],
     resource_locks: flags['resource-locks']?.split(','),
     track_inputs: flags['track-inputs']?.split(','),
     track_outputs: flags['track-outputs']?.split(','),
@@ -338,7 +339,8 @@ async function cliReport() {
   const res = await apiCall('POST', '/api/messages', {
     task_id: flags.task,
     message_id: flags['message-id'],
-    revision: Number(flags.rev || 1),
+    revision: Number(flags.revision ?? 1),
+    project_id: flags.project,
     type: String(flags.type || 'RESULT').toUpperCase(),
     from: flags.from || 'worker-2',
     to: String(flags.to || 'commander,relay').split(','),
@@ -356,6 +358,7 @@ async function cliReport() {
 async function cliReview() {
   const res = await apiCall('POST', `/api/tasks/${encodeURIComponent(flags.task)}/review`, {
     message_id: flags['message-id'],
+    project_id: flags.project,
     from: flags.from || 'commander',
     verdict: String(flags.verdict || '').toUpperCase(),
     revision: flags.revision?Number(flags.revision):undefined,
@@ -502,33 +505,47 @@ async function runDoctor() {
 
 function parseFlags(argv) {
   const out = Object.create(null);
-  // A misspelled project or write constraint must never fall back to a
-  // different assignment. Other commands still accept positional arguments.
-  const strict = command === 'assign';
-  const switches = ['require-online','require-review-online','require-evidence'];
-  const supported = new Set(['data-dir','port','task','project','title','objective','to','priority',
-    'difficulty','tags','depends','supports','reviewer','paths','deliverables','acceptance',
-    'message-id','revision','dependency-mode','resource-locks','track-inputs','track-outputs',...switches]);
+  // Never silently discard a project constraint or a revision guard.
+  // In particular, NaN becomes null when serialized to JSON.
+  const common=['data-dir','port','task','project','message-id','revision'];
+  const switches=['require-online','require-review-online','require-evidence'];
+  const schema={
+    assign:[...common,'title','objective','to','priority','difficulty','tags','depends','supports',
+      'reviewer','paths','deliverables','acceptance','dependency-mode','resource-locks','track-inputs',
+      'track-outputs','model','allow-remote',...switches],
+    review:[...common,'from','verdict','request-seq','review-seq','evidence','notes'],
+    report:[...common,'from','type','to','status','evidence','risks','artifacts'],
+    'confirm-stopped':[...common,'seat','from','stopped'],
+    'pending-stops':['data-dir','port','project'],
+    preview:['data-dir','port','file'],
+    deepseek:['data-dir','port','provider','model','request-id','text','timeout','allow-remote','stdin'],
+  };
+  const strict=Object.hasOwn(schema,command);
+  const supported=new Set(strict?schema[command]:[]);
+  switches.push('allow-remote','stopped','stdin');
   for (let i = 0; i < argv.length; i++) {
     const token = argv[i];
-    if (strict && !token.startsWith('--')) throw Error(`Unexpected assign argument: ${token}`);
+    if (command==='deepseek' && i===0 && ['status','ask'].includes(token)) continue;
+    if (strict && !token.startsWith('--')) throw Error(`Unexpected ${command} argument: ${token}`);
     if (!token.startsWith('--')) continue;
     const eq = token.indexOf('=');
-    const key = token.slice(2, eq === -1 ? undefined : eq);
+    let key = token.slice(2, eq === -1 ? undefined : eq);
+    if(strict && key==='rev')key='revision';
     const next = argv[i + 1];
     let value = eq !== -1 ? token.slice(eq + 1)
       : next !== undefined && !next.startsWith('--') ? argv[++i] : true;
     if (strict) {
-      if (!supported.has(key)) throw Error(`Unknown assign option --${key}`);
-      if (key in out) throw Error(`Repeated assign option --${key}`);
+      if (!supported.has(key)) throw Error(`Unknown ${command} option --${key}`);
+      if (key in out) throw Error(`Repeated ${command} option --${key}`);
       if (switches.includes(key)) {
         if (![true,'true','false'].includes(value)) throw Error(`Use --${key}=true or false`);
         value = value !== 'false';
       } else if (value === true || !value.trim()) {
         throw Error(`Missing value for --${key}`);
       }
-      if (key === 'revision' && (!Number.isSafeInteger(Number(value)) || Number(value) < 1))
-        throw Error('Use a positive integer --revision');
+      if (['revision','request-seq','review-seq'].includes(key) &&
+          (!/^\d+$/.test(value)||!Number.isSafeInteger(Number(value))||Number(value)<1))
+        throw Error('Use a positive integer --'+key);
     }
     out[key] = value;
   }

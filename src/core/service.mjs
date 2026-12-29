@@ -585,6 +585,13 @@ export class CodotService extends EventEmitter {
     }
 
     const current = this.store.getTask(envelope.task_id);
+    if(rawEnvelope.message_id!=null) {
+      const prior=this.store.db.prepare('SELECT task_id,project_id,type,sender,revision FROM messages WHERE message_id=?')
+        .get(envelope.message_id);
+      if(prior && (prior.task_id!==envelope.task_id||prior.project_id!==envelope.project_id||
+          prior.sender!==envelope.from||prior.type!==envelope.type||prior.revision!==envelope.revision))
+        throw new CodotError('MESSAGE_ID_CONFLICT','This message_id belongs to another event.',409);
+    }
     // Keep explicitly addressed clients, but don't rely on a worker knowing
     // which reviewer will eventually claim this result.
     if (['RESULT','BLOCKED'].includes(envelope.type) && !envelope.to.includes('commander'))
@@ -615,7 +622,7 @@ export class CodotService extends EventEmitter {
           reason:message.message_id===envelope.message_id?'DUPLICATE_MESSAGE_ID':'DUPLICATE_EVENT_KEY'};
       }
       if (previous?.sender==='commander' && envelope.from==='commander' && prior.verdict==='ESCALATE') {
-        if (p.verdict!=='REWORK' || p.review_seq==null)
+        if (p.verdict!=='REWORK' || p.review_seq==null || rawEnvelope.revision==null)
           throw new CodotError('ESCALATION_PENDING',
             `Resolve the escalation with REWORK, revision ${current.revision}, review_seq ${previous.seq}, or cancel the task.`,409);
       }
@@ -689,7 +696,7 @@ export class CodotService extends EventEmitter {
         const message=this.store.listMessages({taskId:current.task_id,type:'ASSIGN',limit:1})[0];
         return {duplicate:true,reason:message?.message_id===envelope.message_id?'DUPLICATE_MESSAGE_ID':'DUPLICATE_REVISION',task:current,message:message?.revision===current.revision?message:null};
       }
-      return this.dispatchPool(envelope,source==='selftest',creationFingerprint);
+      return this.dispatchPool(envelope,source==='selftest',creationFingerprint??('raw:'+creationHash(rawEnvelope)));
     }
     if(current?.status==='QUEUED' && envelope.type!=='CANCEL')
       throw new CodotError('NOT_ASSIGNED','Task has no active assignment.',409);
@@ -1048,7 +1055,7 @@ export class CodotService extends EventEmitter {
         input.project_id!=null && String(input.project_id).trim()!==task.project_id ||
         input.workspace_root!=null && path.relative(String(input.workspace_root),task.workspace_root) ||
         input.revision!=null && Number(input.revision)!==prior.revision ||
-        known?.fingerprint && known.fingerprint!==creationHash(input))
+        (known?.fingerprint ? known.fingerprint!==creationHash(input) : String(input.objective||'').trim()!==task.objective))
       throw new CodotError('MESSAGE_ID_CONFLICT','This message_id identifies another request. Use a new message_id.',409);
     if(task.revision!==prior.revision)
       throw new CodotError('STALE_REVISION',`This message_id belongs to ${prior.task_id} revision ${prior.revision}.`,409);
@@ -1147,9 +1154,18 @@ export class CodotService extends EventEmitter {
       throw new CodotError('TASK_NOT_FOUND', `Task ${taskId} not found.`, 404);
     }
     const reviewer = String(input.from || 'commander').trim();
+    if(input.project_id!==undefined&&input.project_id!==task.project_id)
+      throw new CodotError('PROJECT_MISMATCH','Check the review project.',409);
+    for(const field of ['revision','request_seq','review_seq']) {
+      if(input[field]!==undefined && (!Number.isSafeInteger(input[field])||input[field]<1))
+        throw new CodotError('INVALID_REVIEW','Use a positive integer for '+field);
+    }
     if (input.evidence!=null && typeof input.evidence!=='string')
       throw new CodotError('INVALID_EVIDENCE','Provide verification as text in evidence.');
     const verdict = String(input.verdict || '').toUpperCase();
+    if(verdict==='REWORK' && reviewer==='commander' && task.last_review_by==='commander' &&
+        task.last_review_verdict==='ESCALATE' && input.revision===undefined)
+      throw new CodotError('ESCALATION_PENDING','Specify the revision and review_seq of the escalation.',409);
     if (!['PASS', 'REWORK', 'ESCALATE'].includes(verdict)) {
       throw new CodotError('INVALID_VERDICT', 'Verdict must be PASS, REWORK, or ESCALATE.');
     }
@@ -1162,14 +1178,14 @@ export class CodotService extends EventEmitter {
         message_id: input.message_id || `msg_${crypto.randomUUID()}`,
         project_id: task.project_id,
         task_id: task.task_id,
-        revision: Number(input.revision || task.revision),
+        revision: input.revision ?? task.revision,
         type: 'REVIEW',
         from: reviewer,
         to: recipients,
         workspace_root: task.workspace_root,
         payload: {
           verdict,
-          checked_revision: Number(input.revision || task.revision),
+          checked_revision: input.revision ?? task.revision,
           request_seq:input.request_seq,review_seq:input.review_seq,
           evidence: String(input.evidence || '').trim(),
           notes: String(input.notes || input.evidence || '').trim(),
@@ -1416,8 +1432,8 @@ export class CodotService extends EventEmitter {
     const known = type === 'ASSIGN' || !existing ? this.store.projectRoot(projectId) : existing.workspace_root;
     if (!projectId || projectId.length > 64 || /[|\x00-\x1f]/.test(projectId))
       throw new CodotError('INVALID_PROJECT','Invalid project ID.');
-    if (!known && !raw.workspace_root)
-      throw new CodotError('UNKNOWN_PROJECT','Provide a workspace for a new project.');
+    if (!known && (type==='ASSIGN'||!raw.workspace_root))
+      throw new CodotError('UNKNOWN_PROJECT','Register the project workspace with codot_connect or codot_save_project first.');
     if (type === 'ASSIGN' && existing && projectId === existing.project_id &&
         known && path.relative(known, existing.workspace_root))
       throw new CodotError('PROJECT_MOVED',

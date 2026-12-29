@@ -71,3 +71,17 @@ test('an integration with an online-only input cannot give an unconnected reader
   s.reviews.previewOpen();
   assert.equal(s.store.listMessages({type:'REVIEW_PREVIEW'})[0].to[0],'worker-5');
 });
+
+test('a remote native seat cannot receive local-only execution or independent review',t=>{
+  const {s}=setup(t);
+  s.runtime.pulse({seat:'worker-2',remote:true});
+  s.createTask(work('local','worker-2'));
+  assert.equal(s.store.getTask('local').status,'QUEUED');
+  s.createTask(work('review','worker-3',{require_review_online:true}));
+  result(s,'review','worker-3');
+  assert.equal(s.store.getTask('review').reviewer_id,'waiting');
+  assert.equal(s.store.listMessages({type:'REVIEW_REQUEST'}).length,0);
+  const {session}=s.runtime.pulse({seat:'worker-4'});
+  assert.equal(s.store.getTask('review').reviewer_id,'worker-4');
+  assert.throws(()=>s.runtime.pulse({seat:'worker-4',session,remote:true}),/reviewing/);
+});

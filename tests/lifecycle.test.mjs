@@ -76,6 +76,15 @@ test('CLI assigns the explicit project, rejects unknown options and wakes comman
       assert.equal((await cli(...args)).duplicate,true);
       assert.equal(store.listMessages({taskId:id,type}).length,1);
     }
+    const pending=store.getTask('B');
+    service.submitReview('B',{from:pending.reviewer_id,verdict:'PASS',revision:1});
+    const approve=['review','--task','B','--verdict','PASS'];
+    await assert.rejects(cli(...approve,'--rev','2'),/revision/i);
+    await assert.rejects(cli(...approve,'--review-seq','typo'),/positive integer/);
+    await assert.rejects(cli(...approve,'--rev','1','--revision','2'),/Repeated/);
+    assert.throws(()=>service.submitReview('B',{revision:0,verdict:'PASS'}),/positive integer/);
+    assert.equal(store.getTask('B').status,'PENDING_FINAL');
+    assert.equal((await cli(...approve,'--rev','1')).task.status,'DONE');
   } finally {
     server.closeAllConnections();
     await new Promise(resolve=>server.close(resolve));
@@ -163,6 +172,7 @@ test('resolving an escalation requires its sequence, reworks once and keeps the 
   assert.equal(detail.commander_review.verdict,'ESCALATE');
   assert.equal(detail.review_seq,escalation.message.seq);
   const resolve={...decision,review_seq:detail.review_seq,notes:'repair the text'};
+  assert.throws(()=>final('A',{...resolve,revision:undefined}),{code:'ESCALATION_PENDING'});
   assert.throws(()=>final('A',{...resolve,message_id:'escalation'}),{code:'MESSAGE_ID_CONFLICT'});
   const repair=final('A',resolve);
   assert.equal(repair.task.revision,2);
@@ -265,4 +275,20 @@ test('a verified output can satisfy strict approval, but it is rechecked before 
   assert.equal(store.getTask('out.txt').status,'PENDING_FINAL');
   fs.writeFileSync(filename,'abc');
   assert.equal(final('out.txt').task.status,'DONE');
+});
+
+test('message IDs cannot alias another receipt, task objective or unregistered project',t=>{
+  const {service,store,create,other}=fixture(t);
+  assert.throws(()=>create('typo',{project_id:'typo',workspace_root:other}),{code:'UNKNOWN_PROJECT'});
+  assert.equal(store.getTask('typo'),null);
+  service.sendMessage({from:'commander',type:'ASSIGN',task_id:'raw',revision:1,message_id:'raw-request',
+    to:['worker-2'],payload:{objective:'original',require_online:true}});
+  assert.throws(()=>create('raw',{message_id:'raw-request',objective:'changed'}),{code:'MESSAGE_ID_CONFLICT'});
+  create('first',{assignees:['worker-3']});
+  create('second',{assignees:['worker-4']});
+  const report={type:'RESULT',message_id:'one-result',from:'worker-3',task_id:'first',revision:1,
+    to:['commander'],payload:{evidence:'first delivery'}};
+  service.sendMessage(report);
+  assert.throws(()=>service.sendMessage({...report,task_id:'second',from:'worker-4'}),{code:'MESSAGE_ID_CONFLICT'});
+  assert.equal(store.getTask('second').status,'ASSIGNED');
 });

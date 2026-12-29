@@ -457,8 +457,9 @@ export class Pool {
         const l=links.get(a.id);
         if(precheckPins.get(m.task_id)?.has(a.id)||excluded.includes(a.id) || ['SLEEPING','LOST'].includes(l?.state))return false;
         if((p.model||'native')!==(l?.model||'native'))return false;
+        if(l?.remote && p.allow_remote!==true)return false;
         if(p.require_online||p.effort||p.model && p.model!=='native'){
-          if(!l?.connected||l.remote&&p.allow_remote!==true || (p.effort && p.effort!==l.effort))return false;
+          if(!l?.connected || (p.effort && p.effort!==l.effort))return false;
         }
         return true;
       };

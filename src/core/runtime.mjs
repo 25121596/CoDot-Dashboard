@@ -84,7 +84,7 @@ export class Runtime {
       if(remote && payload?.allow_remote!==true)throw Error('Remote processing was not authorized');
       if(payload?.effort && payload.effort!==effort)throw Error('Incompatible reasoning effort');
     }
-    if(model!=='native' && agent.status==='REVIEWING')throw Error('Seat is reviewing');
+    if((remote||model!=='native') && agent.status==='REVIEWING')throw Error('Seat is reviewing');
     const id=session||(fileRenewal&&old.session)||crypto.randomUUID();
     const changed=!old||old.dormant||old.sleeping!==!!sleep||old.seen+45000<=now||
       model!==old.model||old.remote!==!!remote||old.effort!==effort;

@@ -383,6 +383,7 @@ scenario('project selection, routing, log separation and scoped stop preserve ot
 });
 
 scenario('named locks are global across projects and released by scoped stop',({s,d,create,dir})=>{
+  s.setWorkspace({project_id:'second',workspace_root:dir,make_default:false});
   create('A','worker-2',{resource_locks:['gpu']});
   create('B','worker-3',{project_id:'second',workspace_root:dir,resource_locks:['GPU']});
   assert.equal(d.getTask('B').status,'QUEUED');

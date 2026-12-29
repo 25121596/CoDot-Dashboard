@@ -236,7 +236,7 @@ export class CodotStore {
     const eligible = agents.filter((a) => {
       const link=links?.get(a.id);
       if (onlineOnly && !link?.connected) return false;
-      if (link && (link.model!=='native'||['LOST','SLEEPING'].includes(link.state)))return false;
+      if (link && (link.remote||link.model!=='native'||['LOST','SLEEPING'].includes(link.state)))return false;
       if (exclude.has(a.id)) return false;
       if (a.status === 'BLOCKED' || a.activity_scope === 'BLOCKED') return false;
       if (a.status === 'BUSY_OTHER' || a.activity_scope === 'OTHER') return false;
