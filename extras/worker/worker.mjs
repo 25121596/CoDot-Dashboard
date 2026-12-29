@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import {createHash} from 'node:crypto';
 import {setTimeout as delay} from 'node:timers/promises';
+import {postCompletion} from '../../src/adapters/model.mjs';
 
 // No tool execution. A remote model receives only the objective.
 export function readProfile(file) {
@@ -53,13 +54,8 @@ export async function generate(p,job,signal) {
   }
   if(p.protocol==='ollama')body.options={num_predict:p.max_tokens};
   else { body.max_tokens=p.max_tokens; if(p.effort)body.reasoning_effort=p.effort; }
-  const res=await fetch(p.endpoint,{method:'POST',redirect:'error',headers,body:JSON.stringify(body),signal});
-  if(!res.ok)throw Error('Model HTTP '+res.status);
-  const r=await res.json();
-  if(r.model && r.model!==p.model)throw Error('Unexpected response model');
-  const text=p.protocol==='ollama'?r.message?.content:r.choices?.[0]?.message?.content;
-  if(typeof text!=='string'||!text.trim()||Buffer.byteLength(text)>96000)throw Error('Invalid or oversized model output');
-  if(r.done_reason==='length'||r.choices?.[0]?.finish_reason==='length')throw Error('Generation reached token limit');
+  const r=await postCompletion(p,headers,body,signal);
+  const text=r.text;
   const input=r.usage?.prompt_tokens??r.prompt_eval_count??0,output=r.usage?.completion_tokens??r.eval_count??0;
   const cost=(input*(p.input_usd_per_million||0)+output*(p.output_usd_per_million||0))/1e6;
   return {evidence:text,model:p.model,model_usage:{total_tokens:r.usage?.total_tokens??input+output,cost_usd:cost}};

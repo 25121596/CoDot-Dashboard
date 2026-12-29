@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { createCodotServer } from './adapters/server.mjs';
 import { runMcpStdio } from './adapters/mcp.mjs';
+import { deepseek } from './adapters/deepseek.mjs';
 import { APP_ROOT } from './core/charter.mjs';
 import { defaultCodexSessionsDir } from './core/codexUsage.mjs';
 import { getCodexMcpStatus, installCodexMcp } from './core/mcpSetup.mjs';
@@ -46,6 +47,8 @@ async function main() {
       return startServer({ openBrowser: false });
     case 'mcp':
       return runMcpStdio(config);
+    case 'deepseek':
+      return cliDeepSeek();
     case 'brief':
     case 'resume':
       return console.log(JSON.stringify(await apiCall('POST','/api/brief',{project_id:flags.project,
@@ -232,6 +235,21 @@ async function apiCall(method, pathname, body) {
   const data = await res.json().catch(() => ({}));
   if (!res.ok) throw new Error(data.message || `HTTP ${res.status}`);
   return data;
+}
+
+async function cliDeepSeek() {
+  const action=args[1];
+  const options={provider:flags.provider};
+  if (flags['request-id']!==undefined) options.request_id=flags['request-id'];
+  if (action==='ask') {
+    if (flags.stdin===true && flags.text!==undefined) throw Error('Choose --stdin or --text');
+    options.text=flags.stdin===true?fs.readFileSync(0,'utf8'):flags.text;
+    if (flags.model!==undefined) options.model=flags.model;
+    if (flags.timeout!==undefined) options.timeout_seconds=Number(flags.timeout);
+    options.allow_remote=flags['allow-remote']===true || flags['allow-remote']==='true';
+  }
+  const reply=await deepseek(action,options,config,()=>apiCall('GET','/api/health'));
+  console.log(JSON.stringify(reply,null,2));
 }
 
 async function standby(seat, after) {
@@ -487,6 +505,9 @@ Usage:
   codot tray [--no-open]     Launch system tray app (Linux/Windows) & manage daemon
   codot serve                Start headless relay daemon (127.0.0.1:${config.port})
   codot mcp                  Run stdio MCP server (connects to local daemon)
+  codot deepseek status --provider r1|dsh [--request-id ID]
+  codot deepseek ask --provider r1 --model deepseek-r1:1.5b --stdin
+  codot deepseek ask --provider dsh --request-id ID --text "..." --allow-remote [--timeout 0]
   codot brief [--project ID] [--after SEQ]  Decision queue or changes
   codot resume [--project ID]  Load checkpoint and current work
   codot standby --agent ID   Stream actionable NDJSON continuously; --after SEQ resumes

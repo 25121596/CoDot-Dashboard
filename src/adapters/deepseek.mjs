@@ -1,0 +1,73 @@
+import {harness} from './dsh.mjs';
+import {postCompletion,readJsonResponse} from './model.mjs';
+
+const r1Name=name=>typeof name==='string' && /^(?:[\w.-]+\/)?deepseek-r1(?:[-.:][\w.:-]+)?$/i.test(name) && name.length<=100;
+
+function target() {
+  let url;
+  try { url=new URL(process.env.CODOT_R1_ENDPOINT||'http://127.0.0.1:11434/api/chat'); }
+  catch { throw Error('Invalid CODOT_R1_ENDPOINT'); }
+  const remote=!['127.0.0.1','[::1]'].includes(url.hostname);
+  const protocol=url.pathname==='/api/chat'?'ollama':'chat';
+  if (url.username||url.password||url.search||url.hash||!['http:','https:'].includes(url.protocol)||
+      (protocol==='chat'&&!url.pathname.endsWith('/chat/completions')) ||
+      (remote && (url.protocol!=='https:'||process.env.CODOT_R1_ALLOW_REMOTE!=='1')))
+    throw Error('Use a loopback R1 endpoint or explicitly enabled HTTPS without inline credentials');
+  return {endpoint:url.href,remote,protocol};
+}
+
+async function reasoning(action,{model,text,timeout_seconds=90,allow_remote}) {
+  const profile=target();
+  const {remote,protocol,endpoint}=profile;
+  const meta={provider:'r1',remote,protocol};
+  if(action==='status') {
+    // Discovery never sends credentials, text or requests to external hosts.
+    if(remote||protocol!=='ollama')return {...meta,status:'configured',verified:false};
+    try {
+      const response=await fetch(new URL('/api/tags',endpoint),{redirect:'error',signal:AbortSignal.timeout(3000)});
+      const listing=await readJsonResponse(response);
+      const models=listing.models.filter(m=>!m.remote_host && !m.remote_model)
+        .map(m=>m.name).filter(r1Name);
+      return {...meta,status:models.length?'ready':'model_missing',models};
+    } catch { return {...meta,status:'unreachable'}; }
+  }
+  if(!r1Name(model))throw Error('Specify an exact DeepSeek-R1 model ID, e.g. deepseek-r1:1.5b');
+  if(remote && allow_remote!==true)throw Error('Remote processing needs explicit allow_remote=true');
+  if(!Number.isInteger(timeout_seconds)||timeout_seconds<1||timeout_seconds>300)
+    throw Error('R1 timeout_seconds must be an integer from 1 to 300');
+  const signal=AbortSignal.timeout(timeout_seconds*1000);
+  const headers={'Content-Type':'application/json'};
+  if(protocol==='chat' && process.env.CODOT_R1_ENDPOINT && process.env.CODOT_R1_API_KEY)
+    headers.Authorization='Bearer '+process.env.CODOT_R1_API_KEY;
+  const body={model,messages:[{role:'user',content:text}],stream:false};
+  if(protocol==='ollama'){
+    // A loopback Ollama service can itself proxy cloud-only models. Require
+    // an installed local tag before sending user content to the local API.
+    if(!remote) {
+      const {models=[]}=await reasoning('status',{});
+      if(!models.includes(model))throw Error('Exact local R1 model unavailable. Check codot_deepseek_status.');
+    }
+    body.options={num_predict:4096};
+  } else body.max_tokens=4096;
+  const r=await postCompletion({...profile,model},headers,body,signal,true);
+  const input=r.usage?.prompt_tokens??r.prompt_eval_count;
+  const output=r.usage?.completion_tokens??r.eval_count;
+  const tokens=r.usage?.total_tokens??(Number.isSafeInteger(input)&&Number.isSafeInteger(output)?input+output:null);
+  return {...meta,status:'completed',model,answer:r.text,
+    total_tokens:Number.isSafeInteger(tokens)&&tokens>=0?tokens:null};
+}
+
+// An explicit conversation is a client operation, never a relay side effect.
+// It cannot approve work, run local commands, or attach workspace files.
+export async function deepseek(action,args,config,health) {
+  if(!['status','ask'].includes(action)||!['r1','dsh'].includes(args?.provider))throw Error('Choose provider r1 or dsh');
+  const allowed=action==='ask'?['provider','request_id','model','text','timeout_seconds','allow_remote']:['provider','request_id'];
+  if(Object.keys(args).some(key=>!allowed.includes(key)))throw Error('Unsupported DeepSeek argument');
+  if(args.provider==='r1' && args.request_id!==undefined)throw Error('request_id is only available for DSH');
+  if(action==='ask'){
+    if(typeof args.text!=='string'||!args.text.trim()||Buffer.byteLength(args.text)>32768)
+      throw Error('Supply text between 1 and 32768 UTF-8 bytes');
+    if((await health())?.codot_enabled!==true)throw Error('CoDot is OFF. No message sent.');
+  }
+  return args.provider==='dsh'?harness(action,args,config):reasoning(action,args);
+}
