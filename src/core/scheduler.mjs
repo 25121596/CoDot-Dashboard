@@ -79,7 +79,11 @@ export class Pool {
       task_id TEXT PRIMARY KEY, revision INTEGER, request TEXT, queued_at INTEGER, reason TEXT
     );
     CREATE INDEX IF NOT EXISTS idx_pool_groups ON pool_jobs(task_id)
-      WHERE json_type(request,'$.payload.integrates')='array';`);
+      WHERE json_type(request,'$.payload.integrates')='array';
+    INSERT OR IGNORE INTO assignment_requests(message_id,task_id,revision)
+      SELECT json_extract(p.request,'$.message_id'),p.task_id,p.revision
+      FROM tasks t JOIN pool_jobs p ON p.task_id=t.task_id AND p.revision=t.revision
+      WHERE t.status='QUEUED' AND json_extract(p.request,'$.message_id') IS NOT NULL;`);
   }
 
   atomic(fn) {
@@ -159,7 +163,7 @@ export class Pool {
     },true);
   }
 
-  queue(m,rework=false) {
+  queue(m,rework=false,fingerprint=null) {
     const p = m.payload;
     const id = m.task_id;
     const old = this.store.getTask(id);
@@ -185,7 +189,13 @@ export class Pool {
       }
     }
     if (this.db.prepare('SELECT 1 FROM messages WHERE message_id=?').get(m.message_id)) throw new Error('Duplicate message ID');
-    if (old && (m.project_id !== old.project_id || path.resolve(old.workspace_root) !== path.resolve(m.workspace_root))) {
+    const reserved=this.db.prepare('INSERT OR IGNORE INTO assignment_requests VALUES(?,?,?,?)')
+      .run(m.message_id,id,m.revision,fingerprint);
+    if (!reserved.changes) throw new Error('Message ID reserved for an assignment. Use a different message_id.');
+    const registered=this.store.projectRoot(m.project_id);
+    if (registered && path.relative(registered,m.workspace_root))
+      throw new Error('Project workspace changed. Use a new task ID in the registered directory.');
+    if (old && (m.project_id !== old.project_id || path.relative(old.workspace_root,m.workspace_root))) {
       throw new Error('Task ID belongs to another workspace');
     }
     if (old && m.revision <= old.revision) throw new Error('Revision must increase');
@@ -394,10 +404,16 @@ export class Pool {
       }
       yield* rest;
     }
+    const roots=new Map();
     for(const {m,p,resLocks,row,score} of reservedFirst()){
       const task = byId.get(m.task_id);
       const setReason = text=>{if(row.reason!==text)writeReason.run(text,m.task_id,text)};
 
+      if(!roots.has(m.project_id))roots.set(m.project_id,this.store.projectRoot(m.project_id));
+      const root=roots.get(m.project_id);
+      if (!root || path.relative(root,m.workspace_root)) {
+        setReason('项目目录已改变，请核实目录并使用新的任务 ID'); continue;
+      }
       const seatCount = m.to.length || 1;
       const occupied = used.get(m.project_id)||0;
       if (policy.mode==='eco' && m.project_id!==primary) { setReason('节能模式仅运行默认项目'); continue; }

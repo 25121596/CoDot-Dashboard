@@ -112,6 +112,12 @@ export class CodotStore {
         timestamp TEXT NOT NULL
       );
 
+      -- A queued assignment does not have a message yet. Keep its identity
+      -- even when a later revision replaces the one row in pool_jobs.
+      CREATE TABLE IF NOT EXISTS assignment_requests (
+        message_id TEXT PRIMARY KEY, task_id TEXT NOT NULL, revision INTEGER NOT NULL, fingerprint TEXT
+      );
+
       CREATE INDEX IF NOT EXISTS idx_messages_task ON messages (task_id, seq);
       CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks (status, updated_at);
       CREATE INDEX IF NOT EXISTS idx_tasks_project ON tasks (project_id, updated_at DESC, task_id DESC);
@@ -671,11 +677,20 @@ export class CodotStore {
 
   insertMessage(envelope, source = 'api') {
     const messageId = envelope.message_id || `msg_${crypto.randomUUID()}`;
+    const reserved = this.db.prepare('SELECT task_id,revision FROM assignment_requests WHERE message_id=?').get(messageId);
+    if (reserved && (source !== 'pool' || envelope.type !== 'ASSIGN' ||
+        reserved.task_id !== envelope.task_id || reserved.revision !== envelope.revision))
+      throw Error('Message ID reserved for an assignment. Use a different message_id.');
     const timestamp = envelope.timestamp || new Date().toISOString();
     const recipients = Array.isArray(envelope.to) ? envelope.to : [envelope.to].filter(Boolean);
-    const dedupKey = ['PROGRESS','WAKE','REVIEW_REQUEST','REVIEW_RELEASE','TASK_CLOSED','ACK_TIMEOUT','REVIEW_PREVIEW','REVIEW_NUDGE','FINAL_REMINDER'].includes(envelope.type)
+    let dedupKey = ['PROGRESS','WAKE','REVIEW_REQUEST','REVIEW_RELEASE','TASK_CLOSED','ACK_TIMEOUT','REVIEW_PREVIEW','REVIEW_NUDGE','FINAL_REMINDER'].includes(envelope.type)
       ? `${envelope.project_id}|${envelope.task_id}|${envelope.revision}|${envelope.type}|${envelope.from}|${messageId}`
       : `${envelope.project_id}|${envelope.task_id}|${envelope.revision}|${envelope.type}|${envelope.from}`;
+    // A commander may explicitly resolve an escalation. The service checks
+    // the referenced verdict under the same revision before reaching here.
+    if (envelope.type==='REVIEW' && envelope.from==='commander' &&
+        envelope.payload.verdict==='REWORK' && envelope.payload.review_seq!=null)
+      dedupKey+='|after|'+envelope.payload.review_seq;
 
     const byId = this.db.prepare('SELECT * FROM messages WHERE message_id = ?').get(messageId);
     if (byId) {
@@ -916,7 +931,7 @@ export class CodotStore {
         next.last_review_verdict = verdict;
         next.last_review_by = msg.from;
         next.last_review_notes = String(p.notes || p.evidence || '');
-        if (p.issues) next.risks = Array.isArray(p.issues) ? p.issues.join('; ') : String(p.issues);
+        // Review issues belong to the decision, not the author's risk report.
         if (msg.from === 'commander') {
           if (verdict === 'PASS') {
             next.status = 'DONE';

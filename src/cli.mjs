@@ -22,14 +22,7 @@ import { CodotStore } from './core/store.mjs';
 
 const args = process.argv.slice(2);
 const command = (args[0] && !args[0].startsWith('--')) ? args[0] : 'ui';
-const flags = parseFlags(args.slice(args[0] && !args[0].startsWith('--') ? 1 : 0));
-
-const config = loadOrCreateConfig({
-  dataDir: flags['data-dir'],
-  port: flags.port ? Number(flags.port) : undefined,
-  workspaceRoot: flags.workspace,
-  projectId: flags.project,
-});
+let flags, config;
 
 main().catch((err) => {
   console.error(`[codot] ${err?.message || String(err)}`);
@@ -37,6 +30,13 @@ main().catch((err) => {
 });
 
 async function main() {
+  flags = parseFlags(args.slice(args[0] && !args[0].startsWith('--') ? 1 : 0));
+  config = loadOrCreateConfig({
+    dataDir: flags['data-dir'],
+    port: flags.port ? Number(flags.port) : undefined,
+    workspaceRoot: flags.workspace,
+    projectId: command === 'assign' ? undefined : flags.project,
+  });
   switch (command) {
     case 'ui':
     case 'start':
@@ -310,11 +310,21 @@ async function toggleMode(val) {
 async function cliAssign() {
   const res = await apiCall('POST', '/api/tasks', {
     task_id: flags.task,
+    project_id: flags.project,
+    message_id: flags['message-id'],
+    revision: flags.revision !== undefined ? Number(flags.revision) : undefined,
     title: flags.title,
     objective: flags.objective,
-    assignee: flags.to || 'auto',
+    assignees: flags.to?.split(',') || ['auto'],
     priority:flags.priority,difficulty:flags.difficulty,required_tags:flags.tags?.split(','),
     depends_on:flags.depends?.split(','),supports:flags.supports,
+    dependency_mode: flags['dependency-mode'],
+    require_evidence: flags['require-evidence'],
+    require_online: flags['require-online'],
+    require_review_online: flags['require-review-online'],
+    resource_locks: flags['resource-locks']?.split(','),
+    track_inputs: flags['track-inputs']?.split(','),
+    track_outputs: flags['track-outputs']?.split(','),
     reviewer_id: flags.reviewer || 'reviewer-1',
     allowed_paths: flags.paths ? String(flags.paths).split(',') : [],
     deliverables: flags.deliverables ? String(flags.deliverables).split(',') : [],
@@ -327,10 +337,11 @@ async function cliAssign() {
 async function cliReport() {
   const res = await apiCall('POST', '/api/messages', {
     task_id: flags.task,
+    message_id: flags['message-id'],
     revision: Number(flags.rev || 1),
     type: String(flags.type || 'RESULT').toUpperCase(),
     from: flags.from || 'worker-2',
-    to: String(flags.to || 'reviewer-1,relay').split(','),
+    to: String(flags.to || 'commander,relay').split(','),
     payload: {
       status: flags.status || 'DONE',
       evidence: flags.evidence || '',
@@ -344,6 +355,7 @@ async function cliReport() {
 
 async function cliReview() {
   const res = await apiCall('POST', `/api/tasks/${encodeURIComponent(flags.task)}/review`, {
+    message_id: flags['message-id'],
     from: flags.from || 'commander',
     verdict: String(flags.verdict || '').toUpperCase(),
     revision: flags.revision?Number(flags.revision):undefined,
@@ -489,23 +501,36 @@ async function runDoctor() {
 }
 
 function parseFlags(argv) {
-  const out = {};
+  const out = Object.create(null);
+  // A misspelled project or write constraint must never fall back to a
+  // different assignment. Other commands still accept positional arguments.
+  const strict = command === 'assign';
+  const switches = ['require-online','require-review-online','require-evidence'];
+  const supported = new Set(['data-dir','port','task','project','title','objective','to','priority',
+    'difficulty','tags','depends','supports','reviewer','paths','deliverables','acceptance',
+    'message-id','revision','dependency-mode','resource-locks','track-inputs','track-outputs',...switches]);
   for (let i = 0; i < argv.length; i++) {
     const token = argv[i];
+    if (strict && !token.startsWith('--')) throw Error(`Unexpected assign argument: ${token}`);
     if (!token.startsWith('--')) continue;
     const eq = token.indexOf('=');
-    if (eq !== -1) {
-      out[token.slice(2, eq)] = token.slice(eq + 1);
-    } else {
-      const key = token.slice(2);
-      const next = argv[i + 1];
-      if (next !== undefined && !next.startsWith('--')) {
-        out[key] = next;
-        i++;
-      } else {
-        out[key] = true;
+    const key = token.slice(2, eq === -1 ? undefined : eq);
+    const next = argv[i + 1];
+    let value = eq !== -1 ? token.slice(eq + 1)
+      : next !== undefined && !next.startsWith('--') ? argv[++i] : true;
+    if (strict) {
+      if (!supported.has(key)) throw Error(`Unknown assign option --${key}`);
+      if (key in out) throw Error(`Repeated assign option --${key}`);
+      if (switches.includes(key)) {
+        if (![true,'true','false'].includes(value)) throw Error(`Use --${key}=true or false`);
+        value = value !== 'false';
+      } else if (value === true || !value.trim()) {
+        throw Error(`Missing value for --${key}`);
       }
+      if (key === 'revision' && (!Number.isSafeInteger(Number(value)) || Number(value) < 1))
+        throw Error('Use a positive integer --revision');
     }
+    out[key] = value;
   }
   return out;
 }
@@ -531,9 +556,12 @@ Usage:
   codot profile --agent ID --tags tag1,tag2 --max 5
   codot status               Print current CoDot state and tasks
   codot toggle on|off        Turn CoDot mode ON or OFF
-  codot assign --objective ... --to worker-2 [--paths src/a.js]
-  codot report --task TASK-001 --type RESULT --from worker-2 --evidence "..."
-  codot review --task TASK-001 --verdict PASS|REWORK [--from commander]
+  codot assign --objective ... [--project ID] [--to worker-2] [--paths src/a.js]
+      [--task ID] [--revision N] [--message-id KEY] [--depends ID,ID] [--dependency-mode revision|order_only]
+      [--track-inputs FILES] [--track-outputs FILES] [--resource-locks NAMES] [--require-evidence]
+      [--require-online] [--require-review-online]  Use =false to override a project default
+  codot report --task TASK-001 --rev 1 --type RESULT --from worker-2 --evidence "..." [--to commander,relay]
+  codot review --task TASK-001 --revision 1 --verdict PASS|REWORK|ESCALATE [--from commander] [--review-seq N]
   codot next [--after-seq N] [--wait] [--task TASK-001] [--types RESULT,REVIEW]
   codot heartbeat --agent worker-2 --scope other|codot|idle|blocked --activity "..." [--project name]
   codot charter [status|inject|sync-agents]

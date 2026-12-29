@@ -6,6 +6,7 @@ import crypto from 'node:crypto';
 import EventEmitter from 'node:events';
 import fs from 'node:fs';
 import path from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
 import { MAX_MESSAGE_BYTES, ensureDir, sanitizeAgentId, saveConfigPatch } from './config.mjs';
 import {
   detectPersonalCharterConflict,
@@ -523,7 +524,7 @@ export class CodotService extends EventEmitter {
     return { agent: updated };
   }
 
-  sendMessage(rawEnvelope, source = 'api') {
+  sendMessage(rawEnvelope, source = 'api', creationFingerprint = null) {
     if(rawEnvelope?.type==='PULSE' && source==='spool'){
       // A folder-only client can advertise readiness, never an API model.
       const seat=rawEnvelope.from;
@@ -584,13 +585,40 @@ export class CodotService extends EventEmitter {
     }
 
     const current = this.store.getTask(envelope.task_id);
+    // Keep explicitly addressed clients, but don't rely on a worker knowing
+    // which reviewer will eventually claim this result.
+    if (['RESULT','BLOCKED'].includes(envelope.type) && !envelope.to.includes('commander'))
+      envelope.to.push('commander');
     if (envelope.type==='ASSIGN' && envelope.payload.integrates?.length && !this.collecting)
       throw new CodotError('INVALID_BATCH','Declare integrations inside a batch');
     if (envelope.type==='ASSIGN' && envelope.to.includes('commander'))
       throw new CodotError('INVALID_RECIPIENT','Commander cannot execute.');
+    if (envelope.type==='ASSIGN' && envelope.to.includes('relay'))
+      throw new CodotError('INVALID_RECIPIENT','The relay cannot execute. Choose a worker or auto.');
     if (current && (envelope.revision < current.revision ||
         (envelope.type !== 'ASSIGN' && envelope.revision !== current.revision))) {
       throw new CodotError('STALE_REVISION','Check current task revision.',409);
+    }
+    if (['REVIEW','RESULT'].includes(envelope.type) && envelope.payload.evidence!=null &&
+        typeof envelope.payload.evidence!=='string')
+      throw new CodotError('INVALID_EVIDENCE','Provide verification as text in evidence.');
+    if (current && envelope.type==='REVIEW') {
+      const p=envelope.payload;
+      p.verdict=String(p.verdict||'').trim().toUpperCase();
+      const previous=this.reviews.last(current,'REVIEW');
+      const prior=this.reviews.content(previous);
+      // Only an exact retry may succeed after the original decision changed
+      // the task state. Never return a conflicting verdict as a success.
+      if (previous?.sender===envelope.from && sameDecision(prior,p)) {
+        const message=this.store.firstEvent(previous.seq-1);
+        return {duplicate:true,task:current,message,
+          reason:message.message_id===envelope.message_id?'DUPLICATE_MESSAGE_ID':'DUPLICATE_EVENT_KEY'};
+      }
+      if (previous?.sender==='commander' && envelope.from==='commander' && prior.verdict==='ESCALATE') {
+        if (p.verdict!=='REWORK' || p.review_seq==null)
+          throw new CodotError('ESCALATION_PENDING',
+            `Resolve the escalation with REWORK, revision ${current.revision}, review_seq ${previous.seq}, or cancel the task.`,409);
+      }
     }
     if (envelope.type === 'REVIEW' && envelope.from !== 'commander' &&
         !this.store.listAgents().some(a => a.id === envelope.from && ['worker','reviewer'].includes(a.role)))
@@ -608,7 +636,6 @@ export class CodotService extends EventEmitter {
     if (envelope.type === 'REVIEW') {
       if (!current) throw new CodotError('TASK_NOT_FOUND', 'Unknown review task.', 404);
       const p = envelope.payload;
-      p.verdict = String(p.verdict || '').trim().toUpperCase();
       if (!['PASS','REWORK','ESCALATE'].includes(p.verdict))
         throw new CodotError('INVALID_VERDICT', 'Explicit review verdict required.');
       if (p.checked_revision != null && Number(p.checked_revision) !== current.revision)
@@ -634,6 +661,10 @@ export class CodotService extends EventEmitter {
               WHERE r.task_id=? AND r.revision=? AND r.type='RESULT' AND r.sender=?
                 AND v.type='REVIEW' AND v.sender=?`).get(current.task_id,current.revision,current.author_id,current.reviewer_id);
           if (!reviewed) throw new CodotError('REVIEW_REQUIRED','Independent review required before approval.',409);
+          if (!p.evidence?.trim() && this.reviews.assignment(current)?.require_evidence &&
+              this.reviews.packet(current).missing_evidence)
+            throw new CodotError('EVIDENCE_REQUIRED',
+              'Provide verification in evidence or a verified tracked output before final approval.',409);
         } else if (p.verdict !== 'PASS' && !['PENDING_FINAL','BLOCKED','REWORK'].includes(current.status)) {
           throw new CodotError('INVALID_STATE','Wait for independent review or a blocked task.',409);
         }
@@ -653,13 +684,12 @@ export class CodotService extends EventEmitter {
         throw new CodotError('INVALID_STATE','Resume blocked work through a new scheduled revision.',409);
     }
     if (envelope.type==='ASSIGN' && envelope.from!=='commander') throw new CodotError('NOT_COMMANDER','Only commander can enqueue.');
-    if (envelope.type === 'ASSIGN' && !(envelope.to.length===1 && envelope.to[0]==='relay')) {
-
+    if (envelope.type === 'ASSIGN') {
       if (current && current.revision===envelope.revision) {
         const message=this.store.listMessages({taskId:current.task_id,type:'ASSIGN',limit:1})[0];
         return {duplicate:true,reason:message?.message_id===envelope.message_id?'DUPLICATE_MESSAGE_ID':'DUPLICATE_REVISION',task:current,message:message?.revision===current.revision?message:null};
       }
-      return this.dispatchPool(envelope,source==='selftest');
+      return this.dispatchPool(envelope,source==='selftest',creationFingerprint);
     }
     if(current?.status==='QUEUED' && envelope.type!=='CANCEL')
       throw new CodotError('NOT_ASSIGNED','Task has no active assignment.',409);
@@ -672,6 +702,11 @@ export class CodotService extends EventEmitter {
           latest?.reviewer_id !== current?.reviewer_id)
         throw new CodotError('STALE_TASK','Task changed while processing message.',409);
       const inserted = this.store.insertMessage(envelope, source);
+      if (inserted.duplicate && envelope.type==='REVIEW' &&
+          (inserted.message.type!=='REVIEW' || inserted.message.task_id!==envelope.task_id ||
+            inserted.message.from!==envelope.from || inserted.message.revision!==envelope.revision ||
+            !sameDecision(inserted.message.payload,envelope.payload)))
+        throw new CodotError('MESSAGE_ID_CONFLICT','This request conflicts with an existing decision.',409);
       if (!inserted.duplicate && current && !['CANCELLED','DONE'].includes(current.status))
         this.ledger.record(envelope,source);
       if (!inserted.duplicate && envelope.type === 'REVIEW' && envelope.from === 'commander' &&
@@ -770,7 +805,7 @@ export class CodotService extends EventEmitter {
     if (!this.store.isCodotEnabled()) throw new CodotError('CODOT_DISABLED','CoDot disabled',409);
     if (!Array.isArray(tasks) || !tasks.length || tasks.length>this.store.speed().batch ||
         tasks.some(t=>typeof t?.task_id!=='string' || !t.task_id.trim() || t.task_id!==t.task_id.trim() ||
-          (t.assignees && (!Array.isArray(t.assignees) || t.assignees.some(id=>String(id).trim()==='relay'))) || t.to || t.assignee || t.from || this.store.getTask(t.task_id)) ||
+          (t.assignees && (!Array.isArray(t.assignees) || t.assignees.some(id=>String(id).trim()==='relay'))) || t.to || t.assignee || t.from) ||
         new Set(tasks.map(t=>t.task_id.trim())).size!==tasks.length)
       throw new CodotError('INVALID_BATCH','Use distinct new task IDs within the current mode limit.');
     if (new Set(tasks.map(t=>t.message_id).filter(Boolean)).size!==tasks.filter(t=>t.message_id).length)
@@ -815,6 +850,12 @@ export class CodotService extends EventEmitter {
         members.add(id);
       }
     }
+    if(tasks.some(t=>this.store.getTask(t.task_id))){
+      // A retry is all-or-nothing, just like the original transaction.
+      const receipts=tasks.map(t=>this.creationReceipt(t));
+      if(source!=='ui'&&receipts.every(Boolean))return receipts.map(r=>r.task);
+      throw new CodotError('INVALID_BATCH','Use distinct new task IDs or retry every original message_id.');
+    }
     this.store.atomic(()=>{
       this.collecting=true;
       try {
@@ -838,6 +879,22 @@ export class CodotService extends EventEmitter {
         ||rejected?.has(task_id+'#'+revision))
         throw new CodotError('INVALIDATED_INPUT','Invalidated input '+task_id+' r'+revision+'. Check the latest inputs before approval.',409);
     }
+  }
+
+  taskDetail({task_id,project_id,revision}) {
+    const task=this.store.getTask(task_id);
+    if(!task || project_id!=null && task.project_id!==project_id)
+      throw new CodotError('TASK_NOT_FOUND','Unknown task in this project.',404);
+    if(revision!=null && task.revision!==revision)
+      throw new CodotError('STALE_REVISION','Check current task revision.',409);
+    const assignment=this.reviews.assignment(task);
+    const verification=this.reviews.packet(task,{full:true,assignment});
+    const recent=this.store.listMessages({taskId:task_id,limit:6}).filter(m=>m.revision===task.revision);
+    // Long handoffs should not displace the original proof.
+    for(const seq of [verification.result_seq,verification.first_review_seq])
+      if(seq && !recent.some(m=>m.seq===seq))recent.push(this.store.firstEvent(seq-1));
+    recent.sort((a,b)=>a.seq-b.seq);
+    return {task,assignment,recent,verification,inputs:this.ledger.get(task_id,task.revision)?.manifest.inputs};
   }
 
   async reviewInbox(args={},signal){
@@ -943,15 +1000,15 @@ export class CodotService extends EventEmitter {
     return {task_id,revision,seat,action,expires,request_seq};
   }
 
-  dispatchPool(envelope=null,immediate=false) {
+  dispatchPool(envelope=null,immediate=false,creationFingerprint=null) {
     if (!this.store.isCodotEnabled()) return;
     if (!envelope && !this.store.db.prepare("SELECT 1 FROM tasks WHERE status='QUEUED' LIMIT 1").get()) return;
     if (this.collecting && envelope) {
-      this.pool.queue(envelope);
+      this.pool.queue(envelope,false,creationFingerprint);
       return this.store.getTask(envelope.task_id);
     }
     const assigned=this.pool.atomic(()=>{
-      if(envelope) this.pool.queue(envelope);
+      if(envelope) this.pool.queue(envelope,false,creationFingerprint);
       const results=this.pool.dispatch();
       // A loopback test has no worker to pick it up after this call returns.
       // Undo all scheduling decisions before emitting events if it cannot start.
@@ -974,6 +1031,31 @@ export class CodotService extends EventEmitter {
       conflicts:this.store.computePathConflicts(task.task_id).conflicts};
   }
 
+  // Resolve idempotency before deriving an automatic ID, revision or default
+  // project. A replay must not dispatch work, including after a daemon restart.
+  creationReceipt(input) {
+    if(input.message_id===undefined)return;
+    if(typeof input.message_id!=='string'||!input.message_id.trim())
+      throw new CodotError('INVALID_MESSAGE_ID','Use a nonempty message_id.');
+    const id=input.message_id.trim();
+    const known=this.store.db.prepare('SELECT * FROM assignment_requests WHERE message_id=?').get(id);
+    const sent=this.store.db.prepare('SELECT seq,task_id,revision,type FROM messages WHERE message_id=?').get(id);
+    const prior=known||sent;
+    if(!prior)return;
+    const task=this.store.getTask(prior.task_id);
+    if(!task || sent && sent.type!=='ASSIGN' ||
+        input.task_id!=null && String(input.task_id).trim()!==prior.task_id ||
+        input.project_id!=null && String(input.project_id).trim()!==task.project_id ||
+        input.workspace_root!=null && path.relative(String(input.workspace_root),task.workspace_root) ||
+        input.revision!=null && Number(input.revision)!==prior.revision ||
+        known?.fingerprint && known.fingerprint!==creationHash(input))
+      throw new CodotError('MESSAGE_ID_CONFLICT','This message_id identifies another request. Use a new message_id.',409);
+    if(task.revision!==prior.revision)
+      throw new CodotError('STALE_REVISION',`This message_id belongs to ${prior.task_id} revision ${prior.revision}.`,409);
+    return {duplicate:true,reason:'DUPLICATE_MESSAGE_ID',task,
+      message:sent?this.store.firstEvent(sent.seq-1):null};
+  }
+
   createTask(input = {}, source = 'api') {
     if (source === 'ui') {
       throw new CodotError(
@@ -982,10 +1064,12 @@ export class CodotService extends EventEmitter {
         403
       );
     }
+    const replay=this.creationReceipt(input);
+    if(replay)return replay;
     const ws = this.store.getWorkspace();
     const taskId = input.task_id ? String(input.task_id).trim() : this.store.nextTaskId();
     const existing = this.store.getTask(taskId);
-    const revision = input.revision
+    const revision = input.revision!=null
       ? Number(input.revision)
       : existing
         ? existing.revision + 1
@@ -1016,6 +1100,8 @@ export class CodotService extends EventEmitter {
       difficulty: input.difficulty,
       required_tags: input.required_tags,
       depends_on: input.depends_on,
+      dependency_mode: input.dependency_mode,
+      require_evidence: input.require_evidence,
       supports: input.supports,
       preferred_seat: input.preferred_seat,
       pin_timeout_min: input.pin_timeout_min,
@@ -1042,7 +1128,7 @@ export class CodotService extends EventEmitter {
     return this.sendMessage(
       {
         message_id: input.message_id || `msg_${crypto.randomUUID()}`,
-        project_id: input.project_id || existing?.project_id || ws.project_id,
+        project_id: input.project_id ?? existing?.project_id ?? ws.project_id,
         task_id: taskId,
         revision,
         type: 'ASSIGN',
@@ -1051,7 +1137,7 @@ export class CodotService extends EventEmitter {
         workspace_root: input.workspace_root || existing?.workspace_root,
         payload,
       },
-      source
+      source, creationHash(input)
     );
   }
 
@@ -1061,6 +1147,8 @@ export class CodotService extends EventEmitter {
       throw new CodotError('TASK_NOT_FOUND', `Task ${taskId} not found.`, 404);
     }
     const reviewer = String(input.from || 'commander').trim();
+    if (input.evidence!=null && typeof input.evidence!=='string')
+      throw new CodotError('INVALID_EVIDENCE','Provide verification as text in evidence.');
     const verdict = String(input.verdict || '').toUpperCase();
     if (!['PASS', 'REWORK', 'ESCALATE'].includes(verdict)) {
       throw new CodotError('INVALID_VERDICT', 'Verdict must be PASS, REWORK, or ESCALATE.');
@@ -1317,19 +1405,23 @@ export class CodotService extends EventEmitter {
       throw new CodotError('INVALID_RECIPIENT', 'At least one recipient in `to` is required.');
     }
 
-    const revision = Number(raw.revision || 1);
-    if (!Number.isInteger(revision) || revision < 1) {
+    const revision = Number(raw.revision ?? 1);
+    if (!Number.isSafeInteger(revision) || revision < 1) {
       throw new CodotError('INVALID_REVISION', 'revision must be a positive integer.');
     }
 
     const payload = raw.payload && typeof raw.payload === 'object' ? { ...raw.payload } : {};
     const existing = this.store.getTask(taskId);
-    const projectId = String(raw.project_id || existing?.project_id || ws.project_id).trim();
-    const known = existing?.workspace_root || this.store.projectRoot(projectId);
+    const projectId = String(raw.project_id ?? existing?.project_id ?? ws.project_id).trim();
+    const known = type === 'ASSIGN' || !existing ? this.store.projectRoot(projectId) : existing.workspace_root;
     if (!projectId || projectId.length > 64 || /[|\x00-\x1f]/.test(projectId))
       throw new CodotError('INVALID_PROJECT','Invalid project ID.');
     if (!known && !raw.workspace_root)
       throw new CodotError('UNKNOWN_PROJECT','Provide a workspace for a new project.');
+    if (type === 'ASSIGN' && existing && projectId === existing.project_id &&
+        known && path.relative(known, existing.workspace_root))
+      throw new CodotError('PROJECT_MOVED',
+        `Project ${projectId} moved from ${existing.workspace_root} to ${known}. Use a new task ID for the registered workspace.`,409);
     const workspaceRoot = path.resolve(String(raw.workspace_root || existing?.workspace_root || known));
     if (existing && (projectId !== existing.project_id || path.relative(existing.workspace_root, workspaceRoot)))
       throw new CodotError('PROJECT_MISMATCH','Task ID belongs to another workspace.',409);
@@ -1344,6 +1436,9 @@ export class CodotService extends EventEmitter {
         if(payload[field]===undefined)payload[field]=defaults[field]===true;
         if(typeof payload[field]!=='boolean')throw new CodotError('INVALID_POLICY',field+' must be boolean');
       }
+      if (!path.isAbsolute(String(raw.workspace_root || workspaceRoot)) ||
+          !fs.statSync(workspaceRoot,{throwIfNoEntry:false})?.isDirectory())
+        throw new CodotError('INVALID_WORKSPACE','Choose an existing absolute project directory.');
       for (const field of ['allowed_paths', 'forbidden_paths']) {
         if (!payload[field]) continue;
         const safePaths = normalizeList(payload[field]);
@@ -1399,6 +1494,19 @@ export class CodotService extends EventEmitter {
       this.store.db.prepare('DELETE FROM deliveries WHERE seq=?').run(msg.seq);
     }
   }
+}
+
+// Match the stored wire payload, independent of key order and omitted options.
+function sameDecision(stored,payload) {
+  return isDeepStrictEqual(stored,JSON.parse(JSON.stringify(payload)));
+}
+
+// Transport settings can change between attempts. The bound identity fields
+// are checked separately, so a retry may include the server-assigned task ID.
+function creationHash(input) {
+  const {source,compact,message_id,task_id,revision,project_id,workspace_root,...params}=input;
+  const fields=Object.keys(params).sort().filter(k=>params[k]!==undefined).map(k=>[k,params[k]]);
+  return crypto.createHash('sha256').update(JSON.stringify(fields)).digest('hex');
 }
 
 function hasParentTraversal(p) {
