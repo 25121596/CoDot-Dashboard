@@ -569,7 +569,7 @@ Usage:
   codot serve                Start headless relay daemon (127.0.0.1:${config.port})
   codot mcp                  Run stdio MCP server (connects to local daemon)
   codot deepseek status --provider r1|dsh [--request-id ID]
-  codot deepseek ask --provider r1 --model deepseek-r1:1.5b --stdin
+  codot deepseek ask --provider r1 --model <model-id> --stdin
   codot deepseek ask --provider dsh --request-id ID --text "..." --allow-remote [--timeout 0]
   codot preview --file batch.json       Dry run without creating tasks
   codot pending-stops [--project ID]    List unreleased writers

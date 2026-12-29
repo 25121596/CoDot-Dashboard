@@ -2,7 +2,7 @@
 
 在 Codex 里交代任务，用一个本地看板查看多个项目、执行席和验收进度。支持按项目停工、断线恢复和本机 Codex 用量统计。看板通过本地服务协调工作，基础功能无需下载 AI 模型。
 
-> **v0.3.1 新增**　派工预演、逐席停写确认、依赖修订校验、按页读取历史、Linux `.deb` / `tar.gz` 独立包，以及可选的 [DeepSeek-R1 与 DSH 接口](docs/DEEPSEEK.md)。
+> **v0.3.1 新增**　派工预演、逐席停写确认、依赖修订校验、按页读取历史、Linux `.deb` / `tar.gz` 独立包，以及可选的 [DeepSeek（直连模型）与 DSH 接口](docs/DEEPSEEK.md)（注：已发布的 `v0.3.1` 安装包直连仅限 `deepseek-r1`，放宽支持 `deepseek-v4.1-flash` 等任意合法模型 ID 见当前源码）。
 
 [使用要点](#coordination) · [MCP 工具索引](docs/MCP.md) · [模型接入指南](docs/DEEPSEEK.md) · [从源码构建](#build-from-source)
 

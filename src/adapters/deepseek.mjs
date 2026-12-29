@@ -1,7 +1,7 @@
 import {harness} from './dsh.mjs';
 import {postCompletion,readJsonResponse} from './model.mjs';
 
-const r1Name=name=>typeof name==='string' && /^(?:[\w.-]+\/)?deepseek-r1(?:[-.:][\w.:-]+)?$/i.test(name) && name.length<=100;
+const validModel=name=>typeof name==='string' && name.length<=100 && !name.includes('..') && /^[A-Za-z0-9][A-Za-z0-9._:/-]*$/.test(name);
 
 function target() {
   let url;
@@ -12,7 +12,7 @@ function target() {
   if (url.username||url.password||url.search||url.hash||!['http:','https:'].includes(url.protocol)||
       (protocol==='chat'&&!url.pathname.endsWith('/chat/completions')) ||
       (remote && (url.protocol!=='https:'||process.env.CODOT_R1_ALLOW_REMOTE!=='1')))
-    throw Error('Use a loopback R1 endpoint or explicitly enabled HTTPS without inline credentials');
+    throw Error('Use a loopback model endpoint or explicitly enabled HTTPS without inline credentials');
   return {endpoint:url.href,remote,protocol};
 }
 
@@ -29,14 +29,14 @@ async function reasoning(action,{model,text,timeout_seconds=90,allow_remote},che
       const response=await fetch(new URL('/api/tags',endpoint),{redirect:'error',signal:deadline(3000,cancel)});
       const listing=await readJsonResponse(response);
       const models=listing.models.filter(m=>!m.remote_host && !m.remote_model)
-        .map(m=>m.name).filter(r1Name);
+        .map(m=>m.name).filter(validModel);
       return {...meta,status:models.length?'ready':'model_missing',models};
     } catch { return {...meta,status:'unreachable'}; }
   }
-  if(!r1Name(model))throw Error('Specify an exact DeepSeek-R1 model ID, e.g. deepseek-r1:1.5b');
+  if(!validModel(model))throw Error('Specify an exact valid model ID, e.g. deepseek-v4.1-flash or deepseek-r1:1.5b');
   if(remote && allow_remote!==true)throw Error('Remote processing needs explicit allow_remote=true');
   if(!Number.isInteger(timeout_seconds)||timeout_seconds<1||timeout_seconds>300)
-    throw Error('R1 timeout_seconds must be an integer from 1 to 300');
+    throw Error('Direct model timeout_seconds must be an integer from 1 to 300');
   const signal=deadline(timeout_seconds*1000,cancel);
   const headers={'Content-Type':'application/json'};
   if(protocol==='chat' && process.env.CODOT_R1_ENDPOINT && process.env.CODOT_R1_API_KEY)
@@ -47,7 +47,7 @@ async function reasoning(action,{model,text,timeout_seconds=90,allow_remote},che
     // an installed local tag before sending user content to the local API.
     if(!remote) {
       const {models=[]}=await reasoning('status',{},checkEnabled,signal);
-      if(!models.includes(model))throw Error('Exact local R1 model unavailable. Check codot_deepseek_status.');
+      if(!models.includes(model))throw Error('Exact local model unavailable. Check codot_deepseek_status.');
       await checkEnabled(); // The operator may have paused during tag discovery.
     }
     body.options={num_predict:4096};

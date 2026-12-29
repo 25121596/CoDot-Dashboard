@@ -194,7 +194,7 @@ test('invalid authorization, address, model, ID and disabled mode fail before se
   env(t,'CODOT_R1_ENDPOINT',url+'/api/chat');
   for(const job of [dsh,r1])await assert.rejects(run(job,false),/OFF/);
   for(const job of [{...dsh,allow_remote:'false'},{...dsh,model:'r1'},{...dsh,request_id:'1\n2'},
-    {...dsh,timeout_seconds:-1},{...r1,model:'deepseek-reasoner'},{...r1,text:' '},{...r1,endpoint:'untrusted'}])
+    {...dsh,timeout_seconds:-1},{...r1,model:'bad model\nid'},{...r1,model:''},{...r1,model:'../escape'},{...r1,model:'foo/../bar'},{...r1,text:' '},{...r1,endpoint:'untrusted'}])
     await assert.rejects(run(job));
   env(t,'DSH_CODEX_BRIDGE_URL','https://example.invalid/codex-bridge/example/mcp');
   await assert.rejects(run(dsh),/loopback/);
@@ -208,18 +208,22 @@ test('invalid authorization, address, model, ID and disabled mode fail before se
 });
 
 test('loopback R1 uses a local installed tag and reports only the final answer and usage',async t=>{
-  const {url,calls}=await listen(t,(b,req)=>req.url==='/api/tags'?{models:[{name:r1.model},{name:'another'},
-    {name:'deepseek-r1:cloud',remote_host:'external'}]}:
-    {model:b.model,message:{content:'<think>internal</think>answer',thinking:'internal'},prompt_eval_count:4,eval_count:2});
+  const {url,calls}=await listen(t,(b,req)=>req.url==='/api/tags'?{models:[{name:r1.model},{name:'deepseek-v4.1-flash'},
+    {name:'deepseek-r1:cloud',remote_host:'external'},{name:'deepseek-v4.1-flash:cloud',remote_model:'cloud'}]}:
+    {model:b.model,message:{content:b.model===r1.model?'<think>internal</think>answer':'answer',thinking:'internal'},prompt_eval_count:4,eval_count:2});
   env(t,'CODOT_R1_ENDPOINT',url+'/api/chat');
   env(t,'CODOT_R1_API_KEY','not-an-ollama-credential');
-  assert.deepEqual((await status({provider:'r1'})).models,[r1.model]);
+  assert.deepEqual((await status({provider:'r1'})).models,[r1.model,'deepseek-v4.1-flash']);
   await assert.rejects(run({...r1,model:'deepseek-r1:cloud'}),/unavailable/);
+  await assert.rejects(run({...r1,model:'deepseek-v4.1-flash:cloud'}),/unavailable/);
   const answer=await run(r1);
+  const flash=await run({...r1,model:'deepseek-v4.1-flash'});
+  assert.equal(flash.answer,'answer');
+  assert.equal(flash.model,'deepseek-v4.1-flash');
   assert.equal(answer.answer,'answer');
   assert.equal(answer.total_tokens,6);
   assert.equal(answer.model,r1.model);
-  assert.equal(calls.filter(c=>c.path==='/api/chat').length,1);
+  assert.equal(calls.filter(c=>c.path==='/api/chat').length,2);
   assert.deepEqual(calls.at(-1).body.messages,[{role:'user',content:r1.text}]);
   assert.equal(calls.at(-1).auth,undefined);
 });
@@ -268,4 +272,16 @@ test('deepseek ask fails closed when /api/health does not confirm authorization'
   await assert.rejects(deepseek('ask',r1,config,async()=>({ok:true,codot_enabled:true})),/UNAUTHORIZED/);
   await assert.rejects(deepseek('ask',r1,config,async()=>({ok:true,authorized:false,codot_enabled:true})),/UNAUTHORIZED/);
   assert.equal(reached,false);
+});
+
+test('direct adapter preserves literal think tags for generic models while still stripping R1 thinking',async t=>{
+  const content='<think>literal</think> example';
+  const {url}=await listen(t,b=>({model:b.model,choices:[{message:{content},finish_reason:'stop'}]}));
+  env(t,'CODOT_R1_ENDPOINT',url+'/v1/chat/completions');
+  const generic=await run({...r1,model:'translator'});
+  assert.equal(generic.answer,content);
+  const flash=await run({...r1,model:'deepseek-v4.1-flash'});
+  assert.equal(flash.answer,content);
+  const reasoning=await run({...r1,model:'deepseek-r1:1.5b'});
+  assert.equal(reasoning.answer,'example');
 });

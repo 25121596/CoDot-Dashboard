@@ -51,15 +51,15 @@ async function readBoundedJson(res) {
 export async function generate(p,job,signal,beforeSend) {
   if(p.remote && job.allow_remote!==true)throw Error('Remote processing was not authorized');
   if(job.effort && job.effort!==p.effort)throw Error('Incompatible reasoning setting');
-  const r1=/^(?:[\w.-]+\/)?deepseek-r1(?:[-.:][\w.:-]+)?$/i.test(p.model);
+  const r1=/^(?:[\w.-]+\/)?deepseek-(?:r1|reasoner)(?:[-.:][\w.:-]+)?$/i.test(p.model);
   // This directory also ships on its own. A local Ollama daemon can proxy
-  // hosted models, so verify the R1 tag before including the objective.
-  if(r1 && p.protocol==='ollama' && !p.remote) {
+  // hosted models, so verify the installed local tag before sending the objective.
+  if(p.protocol==='ollama' && !p.remote) {
     const tags=await fetch(new URL('/api/tags',p.endpoint),{redirect:'error',signal});
     const listing=tags.ok?await readBoundedJson(tags):(await tags.body?.cancel?.().catch(()=>{}),null);
     const models=listing?.models;
     if(!Array.isArray(models)||!models.some(m=>m?.name===p.model&&!m.remote_host&&!m.remote_model))
-      throw Error('Exact local R1 tag unavailable');
+      throw Error('Exact local model tag unavailable');
   }
   const headers={'Content-Type':'application/json'};
   if(p.api_key_env)headers.Authorization='Bearer '+process.env[p.api_key_env];

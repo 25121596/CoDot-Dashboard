@@ -108,11 +108,12 @@ test('the standalone worker preserves literal think tags from a generic model',a
 });
 
 test('a loopback Ollama cloud tag cannot receive the worker objective',async t=>{
-  const model='deepseek-r1:cloud';
-  const {url,calls}=await localModel(t,()=>({models:[{name:model,remote_model:model,remote_host:'cloud.invalid'}]}));
-  const profile={endpoint:url+'/api/chat',protocol:'ollama',model,max_tokens:100};
-  await assert.rejects(generate(profile,{objective:'private text',allow_remote:false}),/local R1 tag unavailable/);
-  assert.deepEqual(calls,[{path:'/api/tags',body:''}]);
+  for(const model of ['deepseek-r1:cloud','deepseek-v4.1-flash:cloud']){
+    const {url,calls}=await localModel(t,()=>({models:[{name:model,remote_model:model,remote_host:'cloud.invalid'}]}));
+    const profile={endpoint:url+'/api/chat',protocol:'ollama',model,max_tokens:100};
+    await assert.rejects(generate(profile,{objective:'private text',allow_remote:false}),/local model tag unavailable/);
+    assert.deepEqual(calls,[{path:'/api/tags',body:''}]);
+  }
 });
 
 for(const protocol of ['ollama','chat'])test(protocol+' worker requires a verified R1 model and a complete answer',async t=>{
@@ -160,6 +161,10 @@ for(const protocol of ['chat','ollama'])scenario(protocol+' loopback runner chec
   const calls=[];
   const server=createCodotServer(config,s);
   const model=http.createServer(async(req,res)=>{
+    if(req.url==='/api/tags'){
+      res.end(JSON.stringify({models:[{name:'test'}]}));
+      return;
+    }
     let data='';for await(const b of req)data+=b;
     calls.push(JSON.parse(data));
     res.end(JSON.stringify({model:'test',choices:[{message:{content:'ok'}}],message:{content:'ok'},eval_count:5,prompt_eval_count:3}));

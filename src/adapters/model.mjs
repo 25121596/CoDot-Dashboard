@@ -32,9 +32,12 @@ export async function postCompletion({endpoint,model,protocol},headers,body,sign
   if (r?.done_reason==='length'||choice?.finish_reason==='length') throw Error('Generation reached token limit');
   if (r.done===false || (r.done_reason && r.done_reason!=='stop') || (choice?.finish_reason && choice.finish_reason!=='stop'))
     throw Error('Generation did not finish normally');
-  // Older local adapters put reasoning inside a tagged content block.
-  const text=typeof answer==='string'?answer.replace(/^\s*<think>[\s\S]*?<\/think>\s*/i,''):'';
-  if (!text.trim()||/<\/?think>/i.test(text)||Buffer.byteLength(text)>96000)
+  // Older local reasoning adapters put thinking inside a tagged content block;
+  // preserve literal <think> markup from generic models to match extras/worker.
+  const reasoningModel=/^(?:[\w.-]+\/)?deepseek-(?:r1|reasoner)(?:[-.:][\w.:-]+)?$/i.test(model);
+  const raw=typeof answer==='string'?answer:'';
+  const text=reasoningModel?raw.replace(/^\s*<think>[\s\S]*?<\/think>\s*/i,''):raw;
+  if (!text.trim()||(reasoningModel&&/<\/?think>/i.test(text))||Buffer.byteLength(text)>96000)
     throw Error('Invalid or oversized model output');
   return {text,usage:r.usage,prompt_eval_count:r.prompt_eval_count,eval_count:r.eval_count};
 }
