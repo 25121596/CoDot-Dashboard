@@ -110,6 +110,10 @@ curl -fsSL https://github.com/25121596/CoDot-Dashboard/releases/latest/download/
 curl -fsSL https://github.com/25121596/CoDot-Dashboard/releases/latest/download/install.sh | sh
 ```
 
+Debian / Ubuntu 用户也可以从 [Release](https://github.com/25121596/CoDot-Dashboard/releases/latest) 下载 `codot-dashboard_<版本>_all.deb`，在下载目录运行 `sudo apt install ./codot-dashboard_*_all.deb`。系统需提供满足版本要求的 `nodejs` 软件包。安装后从应用菜单或运行 `codot ui` 打开看板。如需配置 Codex MCP，请用普通用户运行 `codot mcp-install`。
+
+在 Linux 上安装 Node.js 和 `dpkg-deb` 后，运行 `./scripts/build-linux.sh` 即可在 `dist/linux/` 构建上述 deb 和 `codot-v<版本>-universal.tar.gz`。解压通用包后，在解压出的项目目录运行 `./scripts/install.sh --local`。
+
 Linux 端适配特性：
 1. 安装到 `~/.local/share/codot`，并在 `~/.local/bin` 生成 `codot` 与 `codot-tray` 启动器；
 2. 写入 XDG 应用菜单入口（`~/.local/share/applications/codot-dashboard.desktop`）与 256px 图标，支持从 KDE/GNOME 应用启动器直接打开；

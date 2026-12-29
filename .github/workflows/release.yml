@@ -59,8 +59,31 @@ jobs:
           name: release-windows
           path: dist/upload/*
 
-  build-unix-and-publish:
-    needs: [test, build-windows]
+  build-linux:
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - name: Build and smoke-test Debian and universal packages
+        run: |
+          ./scripts/build-linux.sh
+          export CODOT_DATA_DIR="$RUNNER_TEMP/codot-data"
+          version=$(node -p 'require("./package.json").version')
+          dpkg-deb -x "dist/linux/codot-dashboard_${version}_all.deb" "$RUNNER_TEMP/deb"
+          "$RUNNER_TEMP/deb/usr/bin/codot" help
+          tar -xzf "dist/linux/codot-v$version-universal.tar.gz" -C "$RUNNER_TEMP"
+          "$RUNNER_TEMP/codot-v$version/src/cli.mjs" help
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-linux
+          path: dist/linux/*
+          if-no-files-found: error
+
+  publish:
+    needs: [build-linux, build-windows]
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -70,17 +93,14 @@ jobs:
         with:
           name: release-windows
           path: dist/assets
-      - name: Package universal tar.gz and checksums
-        shell: bash
+      - name: Download Linux artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: release-linux
+          path: dist/assets
+      - name: Generate checksums
         run: |
-          set -euo pipefail
-          VERSION="${GITHUB_REF_NAME:-v0.2.0}"
-          STAGE="dist/codot-${VERSION}"
-          mkdir -p "$STAGE" dist/assets
-          cp -r src ui desktop codex-plugin scripts docs CHARTER.md README.md LICENSE package.json "$STAGE/"
-          chmod +x "$STAGE/src/cli.mjs" "$STAGE/desktop/codot-tray.py" "$STAGE"/scripts/*.sh
           cp scripts/install.sh scripts/uninstall.sh dist/assets/
-          tar -czf "dist/assets/codot-${VERSION}-universal.tar.gz" -C dist "codot-${VERSION}"
           (cd dist/assets && sha256sum CoDot* codot-* install.* uninstall.sh > SHA256SUMS.txt)
           ls -la dist/assets
       - name: Find release notes for this tag
