@@ -1,0 +1,341 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+import { createCodotServer } from '../src/adapters/server.mjs';
+import { loadOrCreateConfig } from '../src/core/config.mjs';
+import { CodotService } from '../src/core/service.mjs';
+import { CodotStore } from '../src/core/store.mjs';
+import { reviewPage, reviewPrompt, reviewQueue, setupFlow } from '../ui/flow.js';
+import { quotaWindows, seatCounts, todayTokens, taskUrl, verificationHTML } from '../ui/readings.js';
+
+function env(t) {
+  const root=fs.mkdtempSync(path.join(os.tmpdir(),'codot-dashboard-'));
+  const sessionsDir=path.join(root,'sample-sessions');
+  const config=loadOrCreateConfig({dataDir:path.join(root,'data'),workspaceRoot:root,projectId:'sample'});
+  const d=new CodotStore(config.dbPath,config);
+  const s=new CodotService(config,d,{codexUsageOptions:{sessionsDir}});
+  t.after(()=>{s.stopBackgroundLoop();d.close();fs.rmSync(root,{recursive:true,force:true})});
+  const create=(task_id,extra={})=>s.createTask({task_id,assignees:['worker-2'],objective:'work',
+    allowed_paths:[task_id],acceptance:['verify output'],...extra});
+  const send=(task_id,type,payload={})=>s.sendMessage({type,task_id,from:'worker-2',revision:1,
+    to:['commander'],payload});
+  const pending=(id,extra={})=>{
+    create(id,extra);
+    send(id,'RESULT',{evidence:'private result',risks:'original risk'});
+    return s.submitReview(id,{from:d.getTask(id).reviewer_id,verdict:'PASS',evidence:'checked',issues:[]});
+  };
+  return {s,d,create,send,pending,root,sessionsDir,config};
+}
+
+test('seat summaries require independent receipts for connection, acceptance, execution and claim',async t=>{
+  const {s,d,create,send}=env(t);
+  const counts=()=>{
+    const home=seatCounts(s.getState(null,'home').flow.seats);
+    assert.deepEqual(home,seatCounts(s.getState(null,'classic').presence));
+    return home;
+  };
+  create('A');
+  assert.deepEqual(counts(),{online:0,ready:0,waiting:1,accepted:0,executing:0,claimed:0});
+  s.checkReceipts(Date.now()+181000);
+  assert.match(s.getState('sample','home').flow.items[0].reason,/接单超时/);
+  assert.match(s.getState('sample','classic').tasks[0].hint,/确认未启动/);
+  s.runtime.pulse({seat:'worker-2'});
+  assert.equal(counts().online,1);
+  assert.equal(counts().executing,0);
+  send('A','ACK');
+  assert.deepEqual(counts(),{online:1,ready:0,waiting:0,accepted:1,executing:0,claimed:0});
+  send('A','PROGRESS',{evidence:'partial'});
+  assert.equal(counts().executing,1);
+  send('A','RESULT',{evidence:'done'});
+  assert.equal(counts().executing,0);
+  assert.match(s.getState('sample','home').flow.items[0].reason,/在线独立首验席/);
+  const seat=d.getTask('A').reviewer_id;
+  s.runtime.pulse({seat});
+  assert.equal(counts().claimed,0);
+  const page=await s.reviewInbox({seat,claim:true});
+  assert.equal(page.items[0].claimed,true);
+  assert.equal(counts().claimed,1);
+  assert.equal(s.getState('sample','home').flow.items[0].reason,undefined);
+});
+
+test('progress alone does not invent acceptance or mark a seat as executing',t=>{
+  const {s,create,send}=env(t);
+  create('A');
+  send('A','PROGRESS',{evidence:'unexpected progress'});
+  const home=s.getState(null,'home').flow;
+  assert.equal(seatCounts(home.seats).executing,0);
+  assert.match(home.items[0].reason,/缺少接单回执/);
+});
+
+test('cancelled upstream remains visible and two prerequisites are not counted as immediate dispatches',t=>{
+  const {s,d,pending,create}=env(t);
+  pending('A');pending('B');
+  create('C',{depends_on:['A','B']});
+  let state=s.getState('sample','home').flow;
+  const a=state.items.find(t=>t.id==='A');
+  assert.deepEqual(a.unlocks,['C']);
+  assert.equal(a.decision_ready,0);
+  s.submitReview('A',{verdict:'PASS'});
+  state=s.getState('sample','home').flow;
+  assert.equal(state.items.find(t=>t.id==='B').decision_ready,1);
+  assert.equal(d.getTask('C').status,'QUEUED');
+  s.cancelTask('B');
+  const child=s.getState('sample','home').flow.items.find(t=>t.id==='C');
+  assert.match(child.reason,/上游已取消.*sample.*B.*r1.*替换依赖/);
+  assert.equal(s.getState('sample','classic').tasks.find(t=>t.task_id==='C').hint,child.reason);
+  const graph=s.getState('sample','graph').flow.graph;
+  assert.equal(graph.find(n=>n.id==='B').status,'CANCELLED');
+  assert.ok(graph.find(n=>n.id==='C').deps.includes('B'));
+  assert.equal(d.getTask('C').status,'QUEUED');
+  create('B');
+  assert.doesNotMatch(s.getState('sample','home').flow.items.find(t=>t.id==='C').reason||'',/上游已取消/);
+});
+
+test('the same overdue final leads inbox, dashboard and copied instructions across pages and projects',async t=>{
+  const {s,d,pending,create,config}=env(t);
+  const project_id='sample';
+  s.setWorkspace({project_id:'other',workspace_root:config.dataDir,make_default:false});
+  pending('foreign',{project_id:'other'});
+  pending('old');
+  for(let i=0;i<12;i++){
+    pending('new-'+i);
+    create('follower-'+i,{depends_on:['new-'+i]});
+  }
+  d.db.prepare("UPDATE messages SET timestamp=? WHERE task_id='old' AND type='REVIEW'")
+    .run(new Date(Date.now()-180000).toISOString());
+  const inbox=await s.reviewInbox({seat:'commander',project_id});
+  const items=s.getState(project_id,'home').flow.items;
+  const rows=reviewQueue(items);
+  assert.equal(rows.length,13);
+  assert.equal(inbox.remaining,1);
+  assert.equal(rows[0].id,'old');
+  assert.match(rows[0].priority_reason,/2 分钟/);
+  assert.equal(rows[0].review_seq,inbox.items[0].review_seq);
+  assert.equal(s.runtime.brief({project_id}).items[0].id,'old');
+  const first=reviewPage(rows), second=reviewPage(rows,1);
+  assert.deepEqual(first.items.map(x=>x.id),inbox.items.map(x=>x.task_id));
+  assert.equal(first.remaining,1);
+  assert.equal(second.remaining,0);
+  assert.equal(second.items.length,1);
+  assert.ok(!first.items.includes(second.items[0]));
+  const copy=reviewPrompt(first.items,true);
+  assert.ok(copy.includes(JSON.stringify(['old',1,inbox.items[0].review_seq])));
+  assert.ok(!copy.includes('"'+second.items[0].id+'"'));
+  assert.ok(reviewPrompt(second.items,true).includes('"'+second.items[0].id+'"'));
+  assert.doesNotMatch(copy,/foreign|private result/);
+  s.setCodotEnabled(false);
+  assert.equal((await s.reviewInbox({seat:'commander',project_id})).items.length,0);
+  assert.doesNotMatch(reviewPrompt(first.items,false),/codot_review_batch/);
+});
+
+test('quota windows use actual timestamps and durations, including secondary-only, unknown and expired samples',t=>{
+  const {s,sessionsDir}=env(t);
+  const read=()=>s.getCodexUsage({force:true});
+  assert.equal(todayTokens(read()),'未采样');
+  assert.equal(read().codot_on_delta_tokens,null);
+  fs.mkdirSync(sessionsDir);
+  let tick=Date.now()-10000;
+  const sample=rate_limits=>{
+    fs.appendFileSync(path.join(sessionsDir,'limits.jsonl'),JSON.stringify({type:'event_msg',
+      timestamp:new Date(++tick).toISOString(),payload:{type:'token_count',rate_limits}})+'\n');
+    return quotaWindows(read());
+  };
+  assert.deepEqual(quotaWindows(read()),[]);
+  const [week]=sample({secondary:{used_percent:37,window_minutes:10080}});
+  assert.equal(week.label,'7 天');
+  assert.equal(week.value,'37%');
+  assert.equal(week.key,'secondary');
+  const [unknown,empty]=sample({primary:{used_percent:0},secondary:{window_minutes:150}});
+  assert.equal(unknown.label,'时长未知');
+  assert.equal(unknown.value,'0%');
+  assert.equal(empty.label,'150 分钟');
+  assert.equal(empty.value,'未采样');
+  const [expired]=sample({primary:{used_percent:92,window_minutes:180,resets_at:Math.floor(tick/1000)}});
+  assert.equal(expired.percent,null);
+  assert.equal(expired.value,'已过期');
+  assert.equal(quotaWindows(s.getState(null,'home').codex_usage)[0].value,'已过期');
+});
+
+test('worker usage is independent from local session logs, including missing values, explicit zero and coverage',t=>{
+  const {s,d,sessionsDir,create,send}=env(t);
+  const stats=()=>s.getState('sample','performance').flow.models;
+  create('A');send('A','RESULT',{evidence:'ok'});
+  assert.equal(stats()[0].tokens,null);
+  assert.equal(stats()[0].cost_usd,null);
+  create('B');send('B','RESULT',{model_usage:{total_tokens:0,cost_usd:0}});
+  assert.equal(stats()[0].tokens,0);
+  assert.equal(stats()[0].tokens_reported,1);
+  create('C');send('C','RESULT',{model_usage:{total_tokens:111}});
+  const native=stats()[0];
+  assert.equal(native.tokens,111);
+  assert.equal(native.tokens_reported,2);
+  assert.equal(native.cost_reported,1);
+  assert.equal(native.results,3);
+  assert.equal(s.getCodexUsage().codot_on_delta_tokens,null);
+  fs.mkdirSync(sessionsDir);
+  for(const n of [1200,300]){
+    fs.appendFileSync(path.join(sessionsDir,'s'+n+'.jsonl'),JSON.stringify({type:'token_usage_record',
+      timestamp:new Date().toISOString(),payload:{usage:{total_tokens:n}}})+'\n');
+  }
+  const usage=s.getCodexUsage({force:true});
+  assert.equal(usage.scope,'all_sessions');
+  assert.equal(usage.today.total_tokens,1500);
+  assert.equal(usage.codot_on_delta_tokens,null,'no estimate when the baseline directory was unavailable');
+  s.setCodotEnabled(false);s.setCodotEnabled(true);
+  assert.equal(s.getCodexUsage().codot_on_delta_tokens,0);
+  fs.appendFileSync(path.join(sessionsDir,'unrelated.jsonl'),JSON.stringify({type:'token_usage_record',
+    timestamp:new Date().toISOString(),payload:{usage:{total_tokens:300}}})+'\n');
+  assert.equal(s.getCodexUsage({force:true}).codot_on_delta_tokens,300);
+  assert.equal(stats()[0].tokens,111);
+  assert.equal(d.getTask('C').revision,1);
+});
+
+test('multi-seat usage counts individual receipts without biasing single-seat timings',t=>{
+  const {s,d,root}=env(t);
+  const write=d.db.prepare(`INSERT INTO messages(message_id,project_id,task_id,revision,type,sender,
+    recipients_json,workspace_root,payload_json,source,dedup_key,timestamp)
+    VALUES(?,'sample','team',1,?,?,?,?,?,'fixture',?,?)`);
+  function record(type,from,to,payload){
+    const id=type+from;
+    write.run(id,type,from,JSON.stringify(to),root,JSON.stringify(payload),id,new Date().toISOString());
+  }
+  record('ASSIGN','commander',['worker-2','worker-3','relay'],{});
+  record('RESULT','worker-2',['commander'],{model_usage:{total_tokens:87}});
+  record('RESULT','worker-3',['commander'],{});
+  const stats=s.getState('sample','performance').flow;
+  assert.equal(stats.metrics.assignments,0);
+  const [model]=stats.models;
+  assert.equal(model.assignments,2);
+  assert.equal(model.results,2);
+  assert.equal(model.tokens,87);
+  assert.equal(model.tokens_reported,1);
+  assert.equal(model.cost_usd,null);
+  assert.deepEqual(s.getState('other','performance').flow.models,[]);
+});
+
+test('classic pages are stable on ties and inserts, scoped, and omit full evidence; export and legacy state remain complete',async t=>{
+  const {s,d,config,pending,create}=env(t);
+  const project_id='sample';
+  const at='2026-01-01T01:02:03.000Z';
+  const proof='long historical evidence '+ 'x'.repeat(1024);
+  const put=(task_id,updated_at=at)=>d.upsertTask({task_id,project_id,revision:1,
+    status:task_id.endsWith('7')?'CANCELLED':'DONE',title:task_id,
+    workspace_root:config.workspaceRoot,evidence:proof,created_at:at,updated_at});
+  const ids=Array.from({length:2000},(_,i)=>String(i).padStart(4,'0'));
+  d.atomic(()=>{for(const id of ids)put(id)});
+  pending('active');
+  s.setWorkspace({project_id:'other',workspace_root:config.dataDir,make_default:false});
+  create('foreign',{project_id:'other'});
+  s.cancelTask('foreign');
+  const original=s.getState(project_id);
+  const page=s.getState(project_id,'classic');
+  assert.equal(page.tasks.length,21);
+  assert.equal(page.projects.find(p=>p.project_id===project_id).total,2001);
+  assert.ok(Buffer.byteLength(JSON.stringify(page))<Buffer.byteLength(JSON.stringify(original))/2);
+  assert.doesNotMatch(JSON.stringify(page),/historical evidence|private result/);
+  assert.equal(original.tasks.filter(x=>x.evidence===proof).length,ids.length);
+  assert.equal(original.tasks.find(x=>x.task_id==='active').evidence,'private result');
+  const server=createCodotServer(config,s);
+  await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
+  const api=(path,body)=>fetch('http://127.0.0.1:'+server.address().port+'/api/'+path,{
+    method:body?'POST':'GET',body:body?JSON.stringify(body):undefined,
+    headers:{Authorization:'Bearer '+config.token,'content-type':'application/json'}});
+  try {
+    const base='state?view=classic&project_id=sample&limit=100';
+    const first=await (await api(base)).json();
+    const cursor=first.history.next_cursor;
+    assert.ok(cursor);
+    assert.equal((await api('state?view=classic&project_id=other&cursor='+cursor)).status,400);
+    assert.equal((await api(base+'&cursor=!invalid')).status,400);
+    assert.equal((await api('state?view=classic&limit=0')).status,400);
+    assert.equal((await api('state?view=classic&limit=101')).status,400);
+    const old=await (await api('state?project_id=sample')).json();
+    assert.equal(old.tasks.length,2001);
+    const detail=await (await api('detail',{task_id:'active',project_id})).json();
+    assert.equal(detail.task.evidence,'private result');
+    const exported=await (await api('export?project_id=sample')).text();
+    assert.match(exported,/private result/);
+    assert.doesNotMatch(exported,/foreign/);
+    assert.equal(exported,d.exportJsonl(project_id));
+    put('newer','2026-01-02T00:00:00.000Z');
+    d.listTasks=()=>assert.fail('a paged view loaded the full history');
+    const found=[];
+    let next=first;
+    while(next){
+      assert.equal(next.tasks.filter(x=>x.task_id==='active').length,1);
+      assert.ok(next.tasks.every(x=>x.project_id===project_id));
+      assert.ok(next.messages.every(x=>x.task_id==='active'));
+      found.push(...next.tasks.filter(x=>x.task_id!=='active').map(x=>x.task_id));
+      assert.ok(found.length<=ids.length);
+      next=next.history.next_cursor ? await (await api(base+'&cursor='+next.history.next_cursor)).json() : null;
+    }
+    assert.deepEqual(found,ids.reverse());
+  } finally { server.closeAllConnections();server.close(); }
+});
+
+test('verification keeps original risks, all acceptance items and the correct revision; task links stay safe',()=>{
+  const task={task_id:'detail',project_id:'sample',revision:2,workspace_root:'project',
+    last_review_by:'worker-3',last_review_verdict:'PASS',risks:'',status:'PENDING_FINAL'};
+  const verification={revision:2,acceptance:['first', 'second','last'],risks:'original risk',
+    evidence:'source '.repeat(90)+'tail',first_review:{from:'worker-3',verdict:'PASS',issues:[],evidence:'checked'},
+    result_sender:'worker-2',result_at:'2026-02-03T00:00:00Z',model_usage:{total_tokens:0},
+    task_url:'https://example.org/jobs/42',parents:[{id:'parent',rev:3}]};
+  const recent=[{type:'RESULT',from:'worker-2',task_id:'detail',revision:1,payload:{risks:'stale',model:'obsolete'}},
+    {type:'RESULT',from:'worker-2',task_id:'detail',revision:2,payload:{model:'declared',executor:'DSH'}}];
+  const render=v=>verificationHTML({task,verification:v,recent},s=>String(s).replaceAll('<','&lt;'),String);
+  const html=render(verification);
+  for(const token of ['first','second','last','original risk','<details>','tail','checked','DSH / declared',
+    'parent · r3','0 tokens','1 / 1','href="https://example.org/jobs/42"']) assert.ok(html.includes(token),token);
+  assert.doesNotMatch(html,/stale|obsolete/);
+  assert.match(render({...verification,require_evidence:true,missing_evidence:true,risks:'<script>'}),/缺少必需证据/);
+  assert.doesNotMatch(render({...verification,risks:'<script>'}),/<script>/);
+  assert.doesNotMatch(render({...verification,revision:1}),/original risk/);
+  for(const link of ['javascript:alert(1)','data:text/plain,abc','http://127.0.0.1','https://user:pw@example.org',
+    'https://example.org/#token=private','https://example.org/?api_key=key'])assert.equal(taskUrl(link),null);
+});
+
+test('home renders a second review batch, graph retains cancelled nodes and performance distinguishes missing values',async t=>{
+  const saved=new Map();
+  const set=(key,value)=>{
+    saved.set(key,Object.getOwnPropertyDescriptor(globalThis,key));
+    Object.defineProperty(globalThis,key,{value,configurable:true});
+  };
+  t.after(()=>{for(const [key,prop] of saved)if(prop)Object.defineProperty(globalThis,key,prop);else delete globalThis[key]});
+  let copied='';
+  set('sessionStorage',{getItem:()=>null,setItem(){}});
+  set('localStorage',{getItem:()=>null});
+  set('document',{activeElement:null,querySelector:()=>({})});
+  set('navigator',{clipboard:{writeText:async text=>{copied=text}}});
+  const box={querySelector:()=>null,contains:()=>false};
+  const elements={'flow-content':box,'flow-nav':{},app:{classList:{toggle(){}}},'btn-start':{}};
+  const update=setupFlow({$:id=>elements[id],esc:String,labels:{},refresh(){},toast(){}});
+  const base={codot_enabled:true,selected_project:'sample',projects:[{project_id:'sample',total:13,active:13,done:0}]};
+  const items=Array.from({length:13},(_,i)=>({action:'DECIDE',id:'r'+i,project:'sample',r:2,review_rank:i+1,
+    review_seq:10+i,title:'row',unlocks:[],priority_reason:'按等待时间'}));
+  update({...base,view:'home',flow:{items,enabled:true,ready:[],seats:[],checkpoints:[],open:13}});
+  assert.match(box.innerHTML,/剩余 1 项/);
+  await box.onclick({target:{id:'review-copy'}});
+  assert.doesNotMatch(copied,/"r12"/);
+  await box.onclick({target:{id:'review-next'}});
+  assert.match(box.innerHTML,/第 2 批/);
+  await box.onclick({target:{id:'review-copy'}});
+  assert.match(copied,/\["r12",2,22\]/);
+  assert.doesNotMatch(copied,/"r0"/);
+  const go=(view,flow)=>{
+    elements['flow-nav'].onclick({target:{dataset:{view}}});
+    update({...base,view,flow});
+  };
+  go('graph',{critical:['B'],graph:[
+    {id:'A',project:'sample',status:'CANCELLED',r:1,title:'gone',weight:0,deps:[]},
+    {id:'B',project:'sample',status:'QUEUED',r:1,title:'waiting',weight:1,deps:['A']},
+  ]});
+  assert.match(box.innerHTML,/上游已取消/);
+  assert.match(box.innerHTML,/替换依赖/);
+  assert.match(box.innerHTML,/data-task-id="A"/);
+  go('performance',{metrics:{},profiles:[],models:[{model:'demo',results:1,tokens_reported:0,
+    tokens:null,cost_reported:0,cost_usd:null}]});
+  assert.match(box.innerHTML,/未上报/);
+  assert.match(box.innerHTML,/未采样/);
+});

@@ -1,6 +1,7 @@
 import { ReviewDesk } from './reviews.mjs';
 import { Runtime } from './runtime.mjs';
 import { overview } from './flow.mjs';
+import { attentionHints, dependencyImpact, historyPage, recentFeed, seatActivity } from './dashboard.mjs';
 import { Pool, classifyBlockKind } from './scheduler.mjs';
 import crypto from 'node:crypto';
 import EventEmitter from 'node:events';
@@ -92,10 +93,8 @@ export class CodotService extends EventEmitter {
           usage.today_key || '',
           usage.all_time?.total_tokens || 0,
           usage.today?.total_tokens || 0,
-          usage.rate_limits?.primary?.used_percent ?? '',
-          usage.rate_limits?.primary?.expired ? '1' : '0',
-          usage.rate_limits?.secondary?.used_percent ?? '',
-          usage.rate_limits?.secondary?.expired ? '1' : '0',
+          usage.available, usage.today?.calls, usage.rate_limits_updated_at,
+          JSON.stringify(usage.rate_limits),
           usage.codot_on_delta_tokens ?? '',
         ].join('|');
         if (sig !== this._lastUsageSignature) {
@@ -129,7 +128,7 @@ export class CodotService extends EventEmitter {
     if (!this.store.isCodotEnabled()) return;
     if (this.store.getMeta('codot_on_baseline_tokens') === null) {
       const summary = this.codexUsage.getSummary({ force: false });
-      this.store.setMeta('codot_on_baseline_tokens', String(summary.all_time?.total_tokens || 0));
+      this.store.setMeta('codot_on_baseline_tokens', summary.available ? String(summary.all_time.total_tokens) : '');
       this.store.setMeta('codot_on_since', new Date().toISOString());
     }
   }
@@ -138,12 +137,15 @@ export class CodotService extends EventEmitter {
     const summary = this.codexUsage.getSummary({ force });
     const enabled = this.store.isCodotEnabled();
     const baselineRaw = this.store.getMeta('codot_on_baseline_tokens');
-    const baseline = baselineRaw !== null ? Number(baselineRaw) : null;
-    const sessionDelta = enabled && baseline !== null
-      ? Math.max(0, Number(summary.all_time?.total_tokens || 0) - baseline)
+    const baseline = baselineRaw ? Number(baselineRaw) : null;
+    const sessionDelta = enabled && baseline !== null && summary.available &&
+        summary.all_time?.calls>0 && summary.all_time.total_tokens >= baseline
+      ? Number(summary.all_time.total_tokens) - baseline
       : null;
     return {
       ...summary,
+      source: 'codex_session_logs',
+      scope: 'all_sessions',
       codot_on_since: enabled ? this.store.getMeta('codot_on_since') : null,
       codot_on_delta_tokens: sessionDelta,
     };
@@ -177,7 +179,7 @@ export class CodotService extends EventEmitter {
       instructions:'Use this project_id explicitly. Connecting does not dispatch or resume work.'};
   }
 
-  getState(projectId = null, view = null) {
+  getState(projectId = null, view = null, options = {}) {
     const charter = readCharterStatus(this.config);
     if(['home','time','graph','performance','proof'].includes(view)){
       const usage=this.getCodexUsage({force:false});
@@ -187,29 +189,54 @@ export class CodotService extends EventEmitter {
         last_connect:JSON.parse(this.store.getMeta('last_connect','null')),
         charter,agents_md_status:detectPersonalCharterConflict(charter.agents_md_path),
         github_repo:getUpdateRepo(this.config),mcp_status:getCodexMcpStatus(this.config),spool_dir:this.config.spoolDir,
-        codex_usage:{rate_limits:usage.rate_limits,today:usage.today},
+        codex_usage:{rate_limits:usage.rate_limits,rate_limits_updated_at:usage.rate_limits_updated_at,
+          today:usage.today,available:usage.available,source:usage.source,scope:usage.scope},
         flow:overview(this,projectId,true,view),view};
     }
-    const snap = this.store.getSnapshot();
-    const projects = this.store.listProjects(snap.tasks);
-    const tasks = snap.tasks.filter(t => !projectId || t.project_id === projectId).map((t) => ({
+    const paged = view === 'classic';
+    let page;
+    if (paged) {
+      try { page = historyPage(this.store,projectId,options); }
+      catch (e) {
+        if (e instanceof RangeError) throw new CodotError('INVALID_HISTORY_PAGE',e.message);
+        throw e;
+      }
+    }
+    // Open locks and seat ownership must still consider the other projects.
+    // A classic page never loads closed evidence or the full message feed.
+    const snap = paged ? this.store.getSnapshot({
+      tasks:this.store.listOpenCards(),messages:recentFeed(this.store,projectId),
+    }) : this.store.getSnapshot();
+    const projects = this.store.listProjects(paged ? null : snap.tasks);
+    let tasks = snap.tasks.filter(t => !projectId || t.project_id === projectId).map((t) => ({
       ...t,
       block_kind: classifyBlockKind(t),
     }));
     const pool = this.pool.snapshot(snap.tasks);
+    const pendingStops=this.pendingStops?.(projectId) || [];
     if (projectId) {
       const ids = new Set(tasks.map(t => t.task_id));
-      snap.messages = this.store.listMessages({projectId});
+      for (const stop of pendingStops) ids.add(stop.task_id);
+      if (!paged) snap.messages = this.store.listMessages({projectId});
       snap.locks = snap.locks.filter(l => ids.has(l.task_id));
       snap.conflicts = snap.conflicts.filter(c => ids.has(c.task_a) || ids.has(c.task_b));
       for (const key of ['jobs','queue']) pool[key] = pool[key].filter(j => ids.has(j.task_id));
       for (const key of ['awaiting_evidence','error_blocked']) pool[key] = pool[key].filter(id => ids.has(id));
     }
+    const presence = seatActivity(this,this.presence());
+    if (paged) {
+      const hints = attentionHints(this,tasks,presence,dependencyImpact(this.store,projectId));
+      tasks = tasks.map(({task_id,project_id,revision,title,status,updated_at,assignees,allowed_paths,
+        last_review_verdict,block_kind}) => ({task_id,project_id,revision,title:title.slice(0,120),
+        status,updated_at,assignees,allowed_paths,last_review_verdict,block_kind,hint:hints.get(task_id)}));
+      tasks.push(...page.items);
+    }
     return {
       ...snap, speed:this.store.speed(), projects, selected_project: projectId, tasks, pool,
-      pending_stops:this.pendingStops(projectId),
+      pending_stops:pendingStops,
+      ...(paged ? {view,history:{next_cursor:page.next_cursor,limit:page.limit}} : {}),
       waiting_seats: [...this.waiters.keys()],
-      presence:this.presence(),
+      presence,
       charter,
       agents_md_status: detectPersonalCharterConflict(charter.agents_md_path),
       github_repo: getUpdateRepo(this.config),
@@ -437,7 +464,7 @@ export class CodotService extends EventEmitter {
     syncSpoolCharter(this.config, flag);
     if (flag) {
       const summary = this.codexUsage.getSummary({ force: true });
-      this.store.setMeta('codot_on_baseline_tokens', String(summary.all_time?.total_tokens || 0));
+      this.store.setMeta('codot_on_baseline_tokens', summary.available ? String(summary.all_time.total_tokens) : '');
       this.store.setMeta('codot_on_since', updated_at);
     } else {
       this.store.setMeta('codot_on_since', '');

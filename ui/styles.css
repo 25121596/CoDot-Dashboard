@@ -899,5 +899,20 @@ input:focus, textarea:focus, select:focus {
 #limits-form {display:grid;gap:16px}
 #limits-form label {display:flex;align-items:center;justify-content:space-between;gap:22px}
 #limits-form input {width:84px}
+#limits-form input[type=checkbox] {width:18px;height:18px;accent-color:var(--blue);cursor:pointer}
+#history-page {margin:0}
+#stop-banner {max-height:120px;overflow:auto;overflow-wrap:anywhere;flex:none}
+#detail-body {overflow-wrap:anywhere}
+#detail-body .proof-text {white-space:pre-wrap;line-height:1.6}
+#detail-body summary {cursor:pointer;color:var(--blue)}
+#detail-body ul {margin:0;padding-inline-start:20px}
+#detail-body .receipt {border-top:1px solid var(--border);margin-block:8px;padding-top:6px}
+#detail-body a {color:var(--blue)}
+#detail-body .proof-warning {margin:0 0 6px;color:var(--amber)}
+@media(max-width:920px) {
+  .summary-strip,.usage-bar {grid-template-columns:repeat(2,minmax(0,1fr))}
+  .app-shell:not(.modern) {overflow:auto}
+  .app-shell:not(.modern) .main-grid {min-height:680px}
+}
 #limits-form div {text-align:right}
 #speed {color:var(--green)}

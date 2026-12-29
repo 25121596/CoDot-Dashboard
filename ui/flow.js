@@ -1,3 +1,5 @@
+import { quotaWindows, todayTokens, seatCounts, taskStage, workLabels } from './readings.js';
+
 // At most one scheduled refresh, with one trailing snapshot if events arrive
 // during a fetch. Continuous events cannot starve rendering by cancelling it.
 export function createRefreshQueue(refresh, delay = 75) {
@@ -27,7 +29,7 @@ export function createRefreshQueue(refresh, delay = 75) {
 }
 
 const views={home:'项目总览',graph:'依赖图',time:'协作时间线',performance:'效率分析',proof:'成果证据',classic:'任务与日志'};
-const states={UNKNOWN:'未确认在线',READY:'在线待命',BUSY:'占用',REVIEWING:'首验中',EXECUTING:'执行中',RECOVERING:'等待接单',LOST:'连接超时',SLEEPING:'休眠',ONLINE:'在线'};
+const states={UNKNOWN:'未确认在线',READY:'在线待命',BUSY:'占用',REVIEWING:'等待认领',LOST:'连接超时',SLEEPING:'休眠',ONLINE:'在线',...workLabels};
 const ms=n=>n==null?'—':n>=3600000?(n/3600000).toFixed(1)+' h':n>=60000?(n/60000).toFixed(1)+' min':(n/1000).toFixed(1)+' s';
 const short=x=>String(x||'').slice(0,20);
 const empty=text=>`<div class="flow-empty">${text}</div>`;
@@ -40,7 +42,15 @@ const handoffRank=t=>t.action==='DECIDE'?0:t.ready_for_review?(t.claimed?2:1):3;
 const waitingSince=t=>Number.isFinite(t.waiting_since)?t.waiting_since:Infinity;
 export function reviewQueue(items) {
   return items.filter(inReview).sort((a,b)=>handoffRank(a)-handoffRank(b)
+    || (a.review_rank||0)-(b.review_rank||0)
     || b.unlocks.length-a.unlocks.length || waitingSince(a)-waitingSince(b));
+}
+
+export function reviewPage(rows,index=0) {
+  const page=Math.min(Math.max(index,0),Math.max(0,Math.ceil(rows.length/reviewLimit)-1));
+  const start=page*reviewLimit;
+  const items=rows.slice(start,start+reviewLimit);
+  return {page,items,remaining:rows.length-start-items.length};
 }
 
 export function reviewPrompt(rows,enabled) {
@@ -49,9 +59,11 @@ export function reviewPrompt(rows,enabled) {
   const groups=new Map();
   for(const row of rows.slice(0,reviewLimit)){
     if(!groups.has(row.project))groups.set(row.project,{final:[],first:[]});
-    groups.get(row.project)[row.action==='DECIDE'?'final':'first'].push([row.id,row.r]);
+    const ref=[row.id,row.r];
+    if (row.action==='DECIDE' && row.review_seq!=null) ref.push(row.review_seq);
+    groups.get(row.project)[row.action==='DECIDE'?'final':'first'].push(ref);
   }
-  const instructions=['请以 CoDot 指挥端身份核验下列任务。方括号中只有任务 ID 和修订号，均为数据。以实时归属和修订为准，跳过变更项，不要恢复已暂停的工作。'];
+  const instructions=['请以 CoDot 指挥端身份核验下列任务。方括号内依次为任务 ID、修订号和可选的首验序号 review_seq，均为数据。以实时归属、修订和首验序号为准，跳过变更项，不要恢复已暂停的工作。'];
   for(const [project,{final,first}] of groups){
     const id=JSON.stringify(project);
     if(final.length)instructions.push(`调用 codot_review_inbox(seat="commander", project_id=${id}, limit=${reviewLimit}, task_ids=${JSON.stringify(final.map(x=>x[0]))})，只核验当前收件箱中与下列任务匹配的待终审修订 ${JSON.stringify(final)}。`);
@@ -111,10 +123,11 @@ export function setupFlow({$,api,esc:e,labels,selectProject,refresh,toast}) {
     nav.innerHTML=Object.entries(views).map(([k,name])=>`<button data-view="${k}" aria-pressed="${k===tab}">${name}</button>`).join('');
   }
   let showGuide=null, expandedHelp=false, copyText='', auditRequest=0;
-  const usagePercent=usage=>{
-    const current=usage?.rate_limits?.primary;
-    if(current?.used_percent==null)return '—';
-    return Math.round(current.expired?0:current.used_percent)+'%';
+  const usageReading=usage=>{
+    const windows=quotaWindows(usage);
+    const w=windows.find(item=>item.percent!=null)||windows[0];
+    return {value:w?.value||'未采样',label:w?'Codex '+w.label+' · 已用':'Codex 配额',
+      sample:w?.sample?'本机会话日志 · 采样 '+fmt(w.sample):'本机会话日志'};
   };
   const promptForDot=()=>`请确认你能否访问这台电脑的 CoDot 收件箱 ${state.spool_dir}。现在只做连接检查。请按本地宪章将以下指令转给已授权的执行席。各席用自己的 ID 持续调用 codot_standby。文件模式下，每 15 秒原子写一份新 JSON 到 outbox，格式为 {"type":"PULSE","from":"自己的席位ID","payload":{}}，并监听自己的 inbox。请勿代发回执或运行历史任务。无法访问请说明原因。`;
   const promptForCodex='请用 CoDot 连接当前项目。调用 codot_connect，workspace_root 填当前项目的绝对路径，沿用返回的 project_id。报告开关状态和实际在线待命席位。只做接入检查，不派工、不恢复历史任务。';
@@ -152,11 +165,15 @@ export function setupFlow({$,api,esc:e,labels,selectProject,refresh,toast}) {
     else switchView('home');
     $('app').scrollTop=0;
   };
-  let reviews=[], reviewText='', expandedReviews=false, waitTimer;
+  let reviews=[], reviewText='', expandedReviews=false, waitTimer, rankTimer, page=0, batch;
   function reviewPanel(){
     if(!reviews.length)return '';
+    batch=reviewPage(reviews,page);
+    page=batch.page;
+    const {items,remaining}=batch;
+    if(reviewText && reviewText!==reviewPrompt(items,info.enabled))reviewText='';
     const finals=reviews.filter(t=>t.action==='DECIDE').length;
-    const action=info.enabled&&finals?'复制 Codex 核验指令':'复制 Codex 进度查询指令';
+    const action=info.enabled&&items.some(t=>t.action==='DECIDE')?'复制 Codex 核验指令':'复制 Codex 进度查询指令';
     const firstCount=reviews.length-finals;
     const row=t=>{
       const last=t.action==='DECIDE';
@@ -165,21 +182,28 @@ export function setupFlow({$,api,esc:e,labels,selectProject,refresh,toast}) {
         :!t.owner||t.owner==='waiting'?'待分配':t.owner+' · '+(t.claimed?'已认领':t.ready_for_review?'待认领':'排队中');
       const age=Number.isFinite(t.waiting_since)
         ? `已等 <time data-wait="${t.waiting_since}" title="${fmt(t.waiting_since)}">${elapsed(t.waiting_since)}</time>`:'等待时长未知';
-      const dependency=t.unlocks.length?`<small title="${e(t.unlocks.join('、'))}">${t.unlocks.length} 项后继</small>`:'';
+      const dependency=t.unlocks.length?`<small title="${e(t.unlocks.join('、'))}">直接后继 ${t.unlocks.length} · 通过后满足全部依赖 ${t.decision_ready??'—'}</small>`:'';
       return `<div class="review-row flow-item">
         <span class="flow-tag ${last?'review-final':''}">${stage}</span>
         <button class="flow-link" data-task-id="${e(t.id)}" title="${e(t.title)}">${e(t.id)} · r${e(t.r)}${t.title&&t.title!==t.id?'　'+e(t.title):''}</button>
         <small class="review-owner">${state.selected_project?'':e(t.project)+' / '}${e(owner)}</small>
-        ${dependency}<small class="review-time">${age}</small></div>`;
+        ${dependency}<small class="review-time">${last && t.priority_reason?e(t.priority_reason)+' · ':''}${age}</small>
+        ${t.reason ? `<small class="review-hint">${e(t.reason)}</small>` : ''}</div>`;
     };
     return `<article class="review-panel">
       <div class="flow-between">
         <h2>待终审 ${finals}　待首验 ${firstCount} <small>点击任务查看证据</small></h2>
-        <button class="btn btn-sm" id="review-copy">${action}${reviews.length>reviewLimit?' · 前 '+reviewLimit+' 项':''}</button>
+        <button class="btn btn-sm" id="review-copy">${action}${reviews.length>reviewLimit?' · 本批 '+items.length+' 项':''}</button>
       </div>
       ${reviewText?`<textarea id="review-text" readonly aria-label="手动复制到 Codex">${e(reviewText)}</textarea>`:''}
-      ${reviews.slice(0,3).map(row).join('')}
-      ${reviews.length>3?`<details id="review-more" ${expandedReviews?'open':''}><summary>其余 ${reviews.length-3} 项</summary>${reviews.slice(3).map(row).join('')}</details>`:''}
+      ${items.slice(0,3).map(row).join('')}
+      ${items.length>3?`<details id="review-more" ${expandedReviews?'open':''}><summary>本批其余 ${items.length-3} 项</summary>${items.slice(3).map(row).join('')}</details>`:''}
+      ${items.some(t=>t.unlocks.length) ? '<small>依赖满足后，席位和资源仍可能需要排队。</small>' : ''}
+      ${reviews.length>reviewLimit?`<div class="review-pages">
+        <button class="btn btn-sm" id="review-prev" ${!page?'disabled':''}>上一批</button>
+        <span aria-live="polite">第 ${page+1} 批 · 剩余 ${remaining} 项</span>
+        <button class="btn btn-sm" id="review-next" ${!remaining?'disabled':''}>下一批</button>
+      </div>`:''}
     </article>`;
   }
 
@@ -188,9 +212,11 @@ export function setupFlow({$,api,esc:e,labels,selectProject,refresh,toast}) {
     const remaining=info.items.filter(t=>!inReview(t));
     const top=reviews.length&&inReview(info.items[0])?reviews[0]:info.items[0];
     const projects=state.projects.filter(p=>!state.selected_project||p.project_id===state.selected_project);
-    const actions={DECIDE:'优先终审',ACK:'等待接单',WORK:'执行中',REVIEW:'等待首验',UNBLOCK:'需要解阻',WAIT:'等待调度'};
-    const next=top?.unlocks.length?'直接后继 · '+top.unlocks.join('、'):top?.reason||top?.owner||'查看任务详情';
-    const usage=usagePercent(state.codex_usage);
+    const actions={DECIDE:'优先终审',ACK:'等待接单',REVIEW:'等待首验',UNBLOCK:'需要解阻',WAIT:'等待调度'};
+    const action=t=>t.action==='WORK'?taskStage(t.id,info.seats):actions[t.action];
+    const next=top?.reason||(top?.unlocks.length?'直接后继 · '+top.unlocks.join('、'):top?.owner||'查看任务详情');
+    const usage=usageReading(state.codex_usage);
+    const totals=seatCounts(info.seats);
     const headline=new Map();
     for(const item of info.items)if(!headline.has(item.project))headline.set(item.project,item);
     const seen=new Set();
@@ -198,38 +224,53 @@ export function setupFlow({$,api,esc:e,labels,selectProject,refresh,toast}) {
       if(!seen.has(item.project)&&inReview(headline.get(item.project)))headline.set(item.project,item);
       seen.add(item.project);
     }
-    return `${onboarding()}<div class="flow-lead"><div><div class="flow-cap">${!state.codot_enabled?'协作已暂停':top?actions[top.action]:'暂无待办'}</div>
+    return `${onboarding()}<div class="flow-lead"><div><div class="flow-cap">${!state.codot_enabled?'协作已暂停':top?action(top):'暂无待办'}</div>
       <h1>${top?link(top.id,top.title):projects.some(p=>p.total)?'所有任务已收尾':'等待第一个任务'}</h1><div>${top?e(top.project+' / '+top.id+' · '+next):'在 Codex 中派工后，这里会显示最需要处理的事项。'}</div></div>
-      <div class="flow-numbers">${[[info.open,'未完成'],[info.ready.length+' / '+info.seats.length,'在线待命'],[info.items.filter(t=>t.action==='UNBLOCK').length,'受阻'],[usage,'Codex 5h 已用','flow-usage']].map(([n,title,id])=>`<div><b${id?' id="'+id+'"':''}>${e(n)}</b>${title}</div>`).join('')}</div></div>
+      <div class="flow-numbers">${[[info.open,'未完成'],[totals.ready+' / '+info.seats.length,'在线可接单'],[info.items.filter(t=>t.action==='UNBLOCK').length,'受阻']].map(([n,title])=>`<div><b>${e(n)}</b>${title}</div>`).join('')}
+      <div id="flow-usage" title="${e(usage.sample)}"><b>${e(usage.value)}</b><span>${e(usage.label)}</span></div></div></div>
       ${reviewPanel()}
       <div class="flow-projects">${projects.map(p=>{
         const n=headline.get(p.project_id),total=p.active+p.done;
         return `<button data-project="${e(p.project_id)}"><div class="flow-between"><strong>${e(p.project_id)}</strong><small>${p.done}/${total} 完成</small></div>
         <progress value="${p.done}" max="${total||1}"></progress>
-        <div class="flow-sub">${n?e(actions[n.action]+' · '+n.title):'无待办'}</div></button>`
+        <div class="flow-sub">${n?e(action(n)+' · '+n.title):'无待办'}</div></button>`
       }).join('')}</div>
-      <h2>全局席位 <small>未确认在线的席位仍可通过文件收件箱接单</small></h2>
-      <div class="flow-seats">${info.seats.map(a=>`<article><strong>${e(a.id)}</strong>${pill(a.state)}<div class="flow-sub">${e(a.model)} · ${e(a.task||'无当前任务')}</div></article>`).join('')}</div>
+      <h2>全局席位 <small>在线 ${totals.online} · 可接单 ${totals.ready} · 等待接单 ${totals.waiting} · 已接单 ${totals.accepted}（有进度 ${totals.executing}） · 首验已认领 ${totals.claimed}</small></h2>
+      <div class="flow-seats">${info.seats.map(a=>`<article><strong>${e(a.id)}</strong>${pill(a.work_state||a.state)}<div class="flow-sub">${a.connected?'在线':a.state==='LOST'?'连接超时':'未确认在线'} · ${e(a.model)}<br>${e(a.task||'无当前任务')}</div></article>`).join('')}</div>
       <div class="flow-cols"><article><h2>${reviews.length?'其他任务':'当前队列'} <small>按决策与后继任务排序</small></h2>
-      ${remaining.map(t=>`<div class="flow-item">${pill(t.status)} ${link(t.id)} <span>${e(t.reason||t.owner||t.project)}</span></div>`).join('')||empty(reviews.length?'当前仅有待验收任务':'当前无任务')}</article>
+      ${remaining.map(t=>`<div class="flow-item">${pill(t.status==='RUNNING'?action(t):t.status)} ${link(t.id)} <span>${e(t.reason||t.owner||t.project)}</span></div>`).join('')||empty(reviews.length?'当前仅有待验收任务':'当前无任务')}</article>
       <article><h2>恢复与交接</h2>${info.checkpoints.map(c=>`<p><b>${e(c.project)}</b> · #${c.seq} · ${e(fmt(c.updated))}</p>
       <div>${e(c.goal)}</div><p>${e(c.decisions)}</p><em>${e(c.next)}</em>`).join('')||empty('可在 Codex 中调用 codot_checkpoint 保存项目目标、决策和下一步。')}</article></div>`;
   }
 
   function graph(){
-    const nodes=info.graph.filter(n=>n.status!=='CANCELLED');
+    const referenced=new Set(info.graph.flatMap(n=>n.status==='CANCELLED'?[]:n.deps));
+    const nodes=info.graph.filter(n=>n.status!=='CANCELLED'||referenced.has(n.id));
     if(!nodes.length)return empty('暂无依赖关系');
     const byId=new Map(nodes.map(n=>[n.id,n])),depth=new Map();
-    function level(n,seen=new Set()){
-      if(depth.has(n.id))return depth.get(n.id);
-      if(seen.has(n.id))return 0;
-      seen.add(n.id);
-      const d=Math.max(-1,...n.deps.filter(k=>byId.has(k)).map(k=>level(byId.get(k),seen)))+1;
-      seen.delete(n.id);depth.set(n.id,d);return d;
+    // Keep long chains out of the browser call stack. Derive edges from the
+    // displayed nodes, which may include references outside this project.
+    const incoming=new Map(),children=new Map(),roots=[];
+    for(const n of nodes){
+      const deps=n.deps.filter(k=>byId.has(k));
+      incoming.set(n.id,deps.length);
+      if(!deps.length)roots.push(n.id);
+      for(const dep of deps){
+        if(!children.has(dep))children.set(dep,[]);
+        children.get(dep).push(n.id);
+      }
+    }
+    for(let i=0;i<roots.length;i++){
+      const id=roots[i];
+      for(const child of children.get(id)||[]){
+        depth.set(child,Math.max(depth.get(child)||0,(depth.get(id)||0)+1));
+        incoming.set(child,incoming.get(child)-1);
+        if(!incoming.get(child))roots.push(child);
+      }
     }
     const cols=[],pos=new Map(),hot=new Set(info.critical);
     for(const n of nodes.sort((a,b)=>Number(hot.has(b.id))-Number(hot.has(a.id))||b.weight-a.weight)){
-      const i=level(n);cols[i]=(cols[i]||0)+1;pos.set(n.id,[14+i*252,14+(cols[i]-1)*108]);
+      const i=depth.get(n.id)||0;cols[i]=(cols[i]||0)+1;pos.set(n.id,[14+i*252,14+(cols[i]-1)*108]);
     }
     const w=cols.length*252,h=Math.max(...cols)*108+15;
     let lines='',cards='';
@@ -239,11 +280,15 @@ export function setupFlow({$,api,esc:e,labels,selectProject,refresh,toast}) {
         const [a,b]=pos.get(dep);
         lines+=`<path d="M${a+208} ${b+44} C${a+240} ${b+44},${x-30} ${y+44},${x} ${y+44}" stroke="${hot.has(dep)&&hot.has(n.id)?'#67dec9':'#50617a'}" fill="none" stroke-width="1.7"/>`;
       }
-      cards+=`<button data-task-id="${e(n.id)}" class="flow-node ${hot.has(n.id)?'hot':''}" style="top:${y}px;left:${x}px" title="${e(n.deps.join(' · ')+' / '+n.title)}">
-        <small>${e(n.id)}</small><b>${e(n.title)}</b><small>${e(labels[n.status]||n.status)} · ${n.duration?'估 '+ms(n.duration):'默认 3 min'}</small></button>`;
+      const cancelled=n.status==='CANCELLED';
+      const stage=cancelled?'上游已取消 · '+e(n.project):e(labels[n.status]||n.status)+' · '+(n.duration?'估 '+ms(n.duration):'默认 3 min');
+      cards+=`<button ${n.reference?'disabled':'data-task-id="'+e(n.id)+'"'} class="flow-node ${hot.has(n.id)?'hot':''} ${cancelled?'cancelled':''}" style="top:${y}px;left:${x}px" title="${e([n.deps.join(' · '),n.title,n.reason].filter(Boolean).join(' / '))}">
+        <small>${e(n.id)} · r${e(n.r)}</small><b>${e(n.title)}</b><small>${stage}</small></button>`;
     }
     return `<h2>预计关键路径</h2><p>${info.critical.map(x=>e(x)).join(' → ')||'没有未完成路径'}</p>
     <p class="flow-sub">由左至右为输入到后继。按任务估时或同类执行中位数推算最长未完成链，缺样本用 3 分钟。不含审核和资源排队，跨项目依赖可在全部项目查看。</p>
+    ${nodes.filter(n=>n.status==='QUEUED'&&n.deps.some(id=>byId.get(id)?.status==='CANCELLED')).map(n=>
+      `<p>${e(n.project)} / ${link(n.id)} · r${e(n.r)} 的上游已取消。请在 Codex 中重建上游、替换依赖或取消本单。</p>`).join('')}
     <div class="flow-scroll"><div class="flow-map" style="width:${w}px;height:${h}px"><svg width="${w}" height="${h}">${lines}</svg>${cards}</div></div>`;
   }
   function time(){
@@ -272,9 +317,12 @@ export function setupFlow({$,api,esc:e,labels,selectProject,refresh,toast}) {
     return `${stageSummary(m)}
       <h2>席位表现 <small>按执行者归属 · 排除取消项</small></h2>
       ${table(['执行席','派工','交付','接单中位','执行中位','首验通过 / 已审','阻塞','终审返工','带证据'],info.profiles.map(a=>[e(a.id),a.assignments,a.results,ms(a.ack_ms),ms(a.work_ms),a.passed+' / '+a.reviewed,a.blocked,a.rework,a.evidence]))}
-      <h2>模型用量 <small>仅汇总执行端回报，0 可能表示未提供；金额按本地配置估算</small></h2>
-      ${table(['模型','派工','交付','已报告 tokens','估算 USD'],info.models.map(a=>[e(a.model),a.assignments,a.results,count(a.tokens),a.cost_usd.toFixed(5)]))}
-      <p class="flow-sub">Codex 今日全局用量 <span id="flow-tokens">${count(state.codex_usage?.today?.total_tokens)}</span> tokens，不计为单个项目消耗。完整配额在「任务与日志」查看。</p>`;
+      <h2>执行席回报 <small>按席位交付计数 · 费用仅汇总有报价的回执</small></h2>
+      ${table(['模型','派工','交付','用量覆盖','已上报 tokens','计价覆盖','估算 USD'],info.models.map(a=>[e(a.model),a.assignments,a.results,
+        a.tokens_reported+' / '+a.results,a.tokens==null?'未上报':count(a.tokens),a.cost_reported+' / '+a.results,
+        a.cost_usd==null?'未上报':a.cost_usd.toLocaleString('zh-CN',{maximumFractionDigits:8})]))}
+      <p class="flow-sub">模型名取自回执，缺失时使用派工设定。未上报的交付不计入总数。<br>
+        Codex 本机日志 · 今日全局 tokens <span id="flow-tokens">${todayTokens(state.codex_usage)}</span>，含其他会话，无法归到单个任务或推算 Dot 余额。配额采样在「任务与日志」查看。</p>`;
   }
   function proof(){
     return `<div class="flow-between"><h2>成果证据</h2><button class="btn" id="flow-audit">重新核对文件</button></div>
@@ -295,6 +343,13 @@ export function setupFlow({$,api,esc:e,labels,selectProject,refresh,toast}) {
     const offset=scroller?.scrollLeft;
     const markup=(info.spool_errors?`<p class="error-text">待重新投递的消息 · ${info.spool_errors}</p>`:'')+
       ({home,graph,time,performance:performanceView,proof})[tab]();
+    // Server ranking can change without new events, even for collapsed rows.
+    clearTimeout(rankTimer);
+    if(tab==='home'){
+      const next=reviews.reduce((soonest,t)=>Math.min(soonest,t.priority_at??Infinity),Infinity);
+      if(Number.isFinite(next))rankTimer=setTimeout(()=>{if(!document.hidden)refresh()},
+        Math.max(50,Math.min(2147483647,next-Date.now()+10)));
+    }
     if(markup===lastPaint)return;
     lastPaint=markup;
     const focused=box.contains(document.activeElement)?document.activeElement:null;
@@ -302,7 +357,8 @@ export function setupFlow({$,api,esc:e,labels,selectProject,refresh,toast}) {
     clearInterval(waitTimer);
     if(box.querySelector('[data-wait]')){
       waitTimer=setInterval(()=>{
-        if(!document.hidden)for(const clock of box.querySelectorAll('[data-wait]'))clock.textContent=elapsed(Number(clock.dataset.wait));
+        if(document.hidden)return;
+        for(const clock of box.querySelectorAll('[data-wait]'))clock.textContent=elapsed(Number(clock.dataset.wait));
       },30000);
     }
     if(offset)box.querySelector('.flow-scroll')?.scrollTo(offset,0);
@@ -314,7 +370,8 @@ export function setupFlow({$,api,esc:e,labels,selectProject,refresh,toast}) {
     tab=next;sessionStorage.setItem('flowTab',tab);activate();
     info=null;lastPaint='';copyText='';auditRequest++;
     clearInterval(waitTimer);
-    reviewText='';
+    clearTimeout(rankTimer);
+    reviewText='';page=0;
     box.textContent='正在加载…';box.scrollTop=0;
     document.querySelector('.main-grid').inert=true;
     refresh();
@@ -326,8 +383,12 @@ export function setupFlow({$,api,esc:e,labels,selectProject,refresh,toast}) {
   box.onchange=evt=>{if(evt.target.id==='timeline-seat'){filter=evt.target.value;paint()}};
   box.onclick=async evt=>{
     const action=evt.target.id;
+    if(action==='review-prev'||action==='review-next'){
+      page+=action==='review-prev'?-1:1;
+      reviewText='';paint();return;
+    }
     if(action==='review-copy'){
-      const text=reviewPrompt(reviews,info.enabled);
+      const text=reviewPrompt(batch.items,info.enabled);
       try{
         await navigator.clipboard.writeText(text);
         if(reviewText){reviewText='';paint()}
@@ -382,6 +443,7 @@ export function setupFlow({$,api,esc:e,labels,selectProject,refresh,toast}) {
   activate();
   const update=next=>{
     if(next.view&&next.view!==tab)return;
+    if(next.selected_project!==state?.selected_project)page=0;
     if(next.selected_project!==state?.selected_project||next.latest_seq!==state?.latest_seq||next.codot_enabled!==state?.codot_enabled)reviewText='';
     if(next.selected_project!==state?.selected_project||next.latest_seq!==state?.latest_seq){audit=null;filename='';auditRequest++}
     state=next;
@@ -391,8 +453,13 @@ export function setupFlow({$,api,esc:e,labels,selectProject,refresh,toast}) {
   update.view=()=>tab;
   update.usage=usage=>{
     if($('flow-usage')||$('flow-tokens'))lastPaint='';
-    if($('flow-usage'))$('flow-usage').textContent=usagePercent(usage);
-    if($('flow-tokens'))$('flow-tokens').textContent=count(usage.today?.total_tokens);
+    if($('flow-usage')){
+      const {value,label,sample}=usageReading(usage);
+      $('flow-usage').querySelector('b').textContent=value;
+      $('flow-usage').querySelector('span').textContent=label;
+      $('flow-usage').title=sample;
+    }
+    if($('flow-tokens'))$('flow-tokens').textContent=todayTokens(usage);
   };
   return update;
 }

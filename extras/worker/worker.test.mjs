@@ -52,6 +52,26 @@ const listen=async server=>{
   await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
   return 'http://127.0.0.1:'+server.address().port;
 };
+test('missing worker telemetry and pricing stay distinct from explicitly reported zero',async()=>{
+  let usage;
+  const model=http.createServer((req,res)=>{
+    req.resume();
+    res.end(JSON.stringify({choices:[{message:{content:'ok'}}],usage}));
+  });
+  try{
+    const endpoint=await listen(model);
+    const generateUsage=async profile=>(await generate({endpoint,protocol:'chat',model:'sample',max_tokens:10,
+      ...profile},{objective:'test'})).model_usage;
+    assert.equal(await generateUsage(),undefined);
+    usage={prompt_tokens:5};
+    assert.equal(await generateUsage({input_usd_per_million:1,output_usd_per_million:2}),undefined);
+    usage={total_tokens:12};
+    assert.deepEqual(await generateUsage({input_usd_per_million:1,output_usd_per_million:2}),{total_tokens:12});
+    usage={prompt_tokens:0,completion_tokens:0};
+    assert.deepEqual(await generateUsage(),{total_tokens:0});
+    assert.deepEqual(await generateUsage({input_usd_per_million:0,output_usd_per_million:0}),{total_tokens:0,cost_usd:0});
+  }finally{model.closeAllConnections();model.close()}
+});
 for(const protocol of ['chat','ollama'])scenario(protocol+' loopback runner checks authorization, returns text, sleeps and reports usage',async({s,d,config,dir,create})=>{
   const calls=[];
   const server=createCodotServer(config,s);

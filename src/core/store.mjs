@@ -121,6 +121,11 @@ export class CodotStore {
       CREATE INDEX IF NOT EXISTS idx_messages_task ON messages (task_id, seq);
       CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks (status, updated_at);
       CREATE INDEX IF NOT EXISTS idx_tasks_project ON tasks (project_id, updated_at DESC, task_id DESC);
+      CREATE INDEX IF NOT EXISTS idx_tasks_history ON tasks (updated_at DESC, task_id DESC)
+        WHERE status IN ('DONE','CANCELLED');
+      CREATE INDEX IF NOT EXISTS idx_tasks_counts ON tasks (project_id,status,updated_at);
+      CREATE INDEX IF NOT EXISTS idx_tasks_open ON tasks (updated_at DESC,task_id DESC)
+        WHERE status NOT IN ('DONE','CANCELLED');
       CREATE INDEX IF NOT EXISTS idx_messages_project ON messages (project_id, seq);
       CREATE INDEX IF NOT EXISTS idx_messages_assign ON messages (timestamp,task_id,recipients_json) WHERE type='ASSIGN';
     `);
@@ -597,7 +602,7 @@ export class CodotStore {
     const where=[],args=[];
     if(project){where.push('project_id=?');args.push(project)}
     if(!includeClosed)where.push("status NOT IN ('DONE','CANCELLED')");
-    const rows=this.db.prepare(`SELECT task_id,revision,project_id,title,status,reviewer_id,last_review_verdict,
+    const rows=this.db.prepare(`SELECT task_id,revision,project_id,title,status,reviewer_id,last_review_verdict,updated_at,
       assignees_json,substr(risks,1,160) risks FROM tasks ${where.length?'WHERE '+where.join(' AND '):''}
       ORDER BY updated_at DESC,task_id DESC`).all(...args);
     return rows.map(({assignees_json,...r})=>({...r,assignees:JSON.parse(assignees_json)}));
@@ -607,6 +612,23 @@ export class CodotStore {
     return this.db.prepare(`SELECT * FROM tasks WHERE status IN
       ('QUEUED','ASSIGNED','RUNNING','REWORK','BLOCKED','PENDING_REVIEW','PENDING_FINAL')
       ORDER BY updated_at DESC,task_id DESC`).all().map(hydrateTask);
+  }
+
+  // Snapshot fields needed to check cross-project write conflicts, seat
+  // availability and open task cards. Legacy blocked rows may need a fallback
+  // classification from their proof. Never hydrate it for other tasks.
+  listOpenCards() {
+    const rows=this.db.prepare(`SELECT task_id,project_id,revision,status,substr(title,1,120) title,
+        assignees_json,reviewer_id,author_id,allowed_paths_json,last_review_verdict,workspace_root,
+        updated_at,block_kind,
+        CASE WHEN status='BLOCKED' AND block_kind IS NULL THEN risks END risks,
+        CASE WHEN status='BLOCKED' AND block_kind IS NULL THEN evidence END evidence,
+        CASE WHEN status='BLOCKED' AND block_kind IS NULL THEN last_review_notes END last_review_notes
+      FROM tasks WHERE status NOT IN ('DONE','CANCELLED')
+      ORDER BY updated_at DESC,task_id DESC`).all();
+    return rows.map(({assignees_json,allowed_paths_json,...row})=>({
+      ...row, assignees:safeParse(assignees_json,[]),allowed_paths:safeParse(allowed_paths_json,[]),
+    }));
   }
 
   listTasks() {
@@ -1104,10 +1126,8 @@ export class CodotStore {
     return rows.map((r) => JSON.stringify(hydrateMessage(r))).join('\n') + (rows.length ? '\n' : '');
   }
 
-  getSnapshot() {
+  getSnapshot({tasks=this.listTasks(),messages=this.listMessages({limit:150})}={}) {
     const workspace = this.getWorkspace();
-    const tasks = this.listTasks();
-    const messages = this.listMessages({ limit: 150 });
     const agents = this.listAgents();
     const { locks, conflicts } = this.computePathConflicts(null,tasks);
     const loads = this.getReviewerLoadMap();

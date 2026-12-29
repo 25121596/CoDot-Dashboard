@@ -56,9 +56,15 @@ export async function generate(p,job,signal) {
   else { body.max_tokens=p.max_tokens; if(p.effort)body.reasoning_effort=p.effort; }
   const r=await postCompletion(p,headers,body,signal);
   const text=r.text;
-  const input=r.usage?.prompt_tokens??r.prompt_eval_count??0,output=r.usage?.completion_tokens??r.eval_count??0;
-  const cost=(input*(p.input_usd_per_million||0)+output*(p.output_usd_per_million||0))/1e6;
-  return {evidence:text,model:p.model,model_usage:{total_tokens:r.usage?.total_tokens??input+output,cost_usd:cost}};
+  const input=r.usage?.prompt_tokens??r.prompt_eval_count,output=r.usage?.completion_tokens??r.eval_count;
+  const count=n=>Number.isSafeInteger(n)&&n>=0;
+  const breakdown=count(input)&&count(output);
+  const usage={};
+  if(count(r.usage?.total_tokens))usage.total_tokens=r.usage.total_tokens;
+  else if(breakdown)usage.total_tokens=input+output;
+  if(breakdown&&p.input_usd_per_million!=null&&p.output_usd_per_million!=null)
+    usage.cost_usd=(input*p.input_usd_per_million+output*p.output_usd_per_million)/1e6;
+  return {evidence:text,model:p.model,...(Object.keys(usage).length?{model_usage:usage}:{})};
 }
 
 export async function runWorker(api,flags) {

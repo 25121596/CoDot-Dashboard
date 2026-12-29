@@ -40,6 +40,7 @@
 .flow-node {position:absolute;width:208px;height:88px;padding:9px 12px}
 .flow-node>* {display:block;white-space:nowrap;text-overflow:ellipsis;overflow:hidden}
 .flow-node.hot {border-color:#68cdbd;background:#103c41}
+.flow-node.cancelled {border-style:dashed;background:#202836;color:#bcc6d6}
 .flow-row {display:grid;grid-template-columns:190px 185px 1fr 76px;gap:10px;align-items:center;font-size:12px;min-width:780px;padding:9px 0}
 .flow-row>button {text-overflow:ellipsis;white-space:nowrap;overflow:hidden}
 .bands {height:14px;background:#223148;position:relative;border-radius:3px;overflow:hidden}
@@ -81,6 +82,9 @@
 .review-panel .review-row{font-size:13px;gap:12px;padding:8px 0}
 .review-panel .review-final{color:#8eebd9;background:#113f40}
 .review-panel .review-time{margin-left:auto;white-space:nowrap}
+#flow-content .review-hint{flex-basis:100%;color:#f1c87d}
+.review-pages{display:flex;align-items:center;justify-content:flex-end;gap:10px;margin-top:12px;flex-wrap:wrap}
+.review-pages span{color:#b9cde0;font-size:12px}
 .review-panel .flow-link{max-width:42%;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
 .review-panel summary{cursor:pointer;color:#99c7fb;font-size:12px;padding:6px 0 0}
 #review-copy{background:#12423f;border-color:#2d7068;color:#94edd9}

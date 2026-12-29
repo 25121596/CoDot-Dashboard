@@ -57,7 +57,7 @@
       <span id="project-progress"></span>
       <span id="project-path" class="muted small"></span>
       <button class="btn btn-sm" id="project-add">＋ 新建项目</button>
-      <button class="btn btn-sm" id="limits-open">项目配额</button>
+      <button class="btn btn-sm" id="limits-open">配额与在线要求</button>
       <button class="btn btn-sm" id="project-default" >设为默认</button>
       <button class="btn btn-sm btn-danger" id="project-stop">本项目停工</button>
     </section>
@@ -68,6 +68,9 @@
         <label>优先保障执行席（0–6）<input type="number" min="0" max="6" required id="limits-min"></label>
         <label>最多执行席（1–6）<input type="number" min="1" max="6" required id="limits-max"></label>
         <span class="muted small">空闲名额可借用，正在执行的任务不会被抢占。</span>
+        <label>仅派给在线执行席<input type="checkbox" id="limits-require_online"></label>
+        <label>仅派给在线独立首验席<input type="checkbox" id="limits-require_review_online"></label>
+        <span class="muted small">未勾选时，原生席位仍可通过文件收件箱接单。<br>指定模型及任务本身的在线要求仍然生效。</span>
         <div><button type="button" class="btn" id="limits-close">取消</button> <button class="btn btn-primary">保存</button></div>
       </form>
     </dialog>
@@ -79,6 +82,7 @@
     </div>
 
     <div id="conflict-banner" class="banner banner-danger hidden"></div>
+    <div id="stop-banner" class="banner banner-warn hidden" role="status"></div>
 
     <nav id="flow-nav" aria-label="协作视图"></nav>
     <div id="flow-content"></div>
@@ -115,8 +119,11 @@
         <div class="pool-tools">
           <span id="pool-summary" class="muted small"></span>
           <button id="history-toggle" class="btn" hidden></button>
-          <button id="history-clear" class="btn">清除已完成</button>
-          <button id="history-restore" class="btn" hidden>恢复已清除</button>
+          <button id="history-clear" class="btn">隐藏本页已完成</button>
+          <button id="history-restore" class="btn" hidden>恢复本页</button>
+          <button id="history-prev" class="btn" hidden>上一页</button>
+          <span id="history-page" class="muted small" aria-live="polite" hidden></span>
+          <button id="history-next" class="btn" hidden>下一页</button>
         </div>
         <div id="kanban-board" class="kanban-board"></div>
       </section>

@@ -55,8 +55,14 @@ export class CodexUsageScanner {
     if (!fs.existsSync(this.cachePath)) return;
     try {
       const raw = JSON.parse(fs.readFileSync(this.cachePath, 'utf8'));
-      if (raw?.version !== 1 || raw.sessionsDir !== this.sessionsDir) return;
+      if (![1,2].includes(raw?.version) || raw.sessionsDir !== this.sessionsDir) return;
       for (const [fp, entry] of Object.entries(raw.files || {})) {
+        // Version 1 inferred window durations and missing percentages. Re-read
+        // affected recent logs and keep historical usage totals outside the scan.
+        if (raw.version === 1 && entry.latestRateLimits) {
+          entry.latestRateLimits = null;
+          entry.offset = 0;
+        }
         this.fileCache.set(fp, entry);
       }
     } catch {
@@ -72,7 +78,7 @@ export class CodexUsageScanner {
       }
       fs.writeFileSync(
         this.cachePath,
-        JSON.stringify({ version: 1, sessionsDir: this.sessionsDir, files }),
+        JSON.stringify({ version: 2, sessionsDir: this.sessionsDir, files }),
         'utf8'
       );
     } catch {
@@ -218,7 +224,7 @@ export class CodexUsageScanner {
       .sort((a, b) => b.total_tokens - a.total_tokens);
 
     const nowSec = Math.floor(now / 1000);
-    const rateLimits = bestRateLimits ? annotateRateLimitsExpiry(bestRateLimits, nowSec) : null;
+    const rateLimits = bestRateLimits ? annotateRateLimitsExpiry(bestRateLimits, nowSec, bestRateTs / 1000) : null;
 
     this.lastSummary = {
       available: true,
@@ -247,24 +253,26 @@ function inferDateMsFromPath(filePath) {
   return Number.isNaN(d.getTime()) ? 0 : d.getTime();
 }
 
-function annotateWindowExpiry(win, nowSec) {
+function annotateWindowExpiry(win, nowSec, sampledAt) {
   if (!win) return null;
-  const resetsAt = win.resets_at ? Number(win.resets_at) : null;
-  const expired = Boolean(resetsAt && nowSec >= resetsAt);
-  const rawPct = Number(win.used_percent || 0);
+  const expired = win.resets_at != null ? nowSec >= win.resets_at
+    : Boolean(win.window_minutes && sampledAt && nowSec >= sampledAt + win.window_minutes * 60);
+  const rawPct = win.used_percent;
   return {
     ...win,
     expired,
     last_reported_used_percent: rawPct,
-    used_percent: expired ? 0 : rawPct,
+    // Keep the legacy expired-window field for existing clients. The dashboard
+    // displays expiry, never this placeholder as a fresh measurement.
+    used_percent: expired && rawPct != null ? 0 : rawPct,
   };
 }
 
-function annotateRateLimitsExpiry(rl, nowSec) {
+function annotateRateLimitsExpiry(rl, nowSec, sampledAt) {
   return {
     ...rl,
-    primary: annotateWindowExpiry(rl.primary, nowSec),
-    secondary: annotateWindowExpiry(rl.secondary, nowSec),
+    primary: annotateWindowExpiry(rl.primary, nowSec, sampledAt),
+    secondary: annotateWindowExpiry(rl.secondary, nowSec, sampledAt),
   };
 }
 
@@ -384,9 +392,9 @@ function processLine(lineBuf, entry, seenSet) {
 
   if (obj.type === 'event_msg' && obj.payload?.type === 'token_count') {
     const info = obj.payload.info;
-    if (obj.payload.rate_limits && (!Number.isNaN(tsMs) ? tsMs : Date.now()) >= (entry.latestRateTs || 0)) {
+    if (obj.payload.rate_limits && Number.isFinite(tsMs) && tsMs >= (entry.latestRateTs || 0)) {
       entry.latestRateLimits = sanitizeRateLimits(obj.payload.rate_limits);
-      entry.latestRateTs = !Number.isNaN(tsMs) ? tsMs : Date.now();
+      entry.latestRateTs = tsMs;
       entry.latestContextWindow = info?.model_context_window || entry.latestContextWindow;
     }
 
@@ -421,22 +429,22 @@ function processLine(lineBuf, entry, seenSet) {
 }
 
 function sanitizeRateLimits(rl) {
+  const number = x => typeof x === 'number' || (typeof x === 'string' && x.trim()) ? Number(x) : NaN;
+  const clean = win => {
+    if (!win || typeof win !== 'object') return null;
+    const percent = number(win.used_percent);
+    const minutes = number(win.window_minutes);
+    const reset = number(win.resets_at);
+    return {
+      used_percent: Number.isFinite(percent) && percent >= 0 && percent <= 100 ? percent : null,
+      window_minutes: Number.isSafeInteger(minutes) && minutes > 0 ? minutes : null,
+      resets_at: Number.isSafeInteger(reset) && reset > 0 ? reset : null,
+    };
+  };
   return {
     plan_type: rl.plan_type || null,
-    primary: rl.primary
-      ? {
-          used_percent: Number(rl.primary.used_percent || 0),
-          window_minutes: Number(rl.primary.window_minutes || 300),
-          resets_at: rl.primary.resets_at ? Number(rl.primary.resets_at) : null,
-        }
-      : null,
-    secondary: rl.secondary
-      ? {
-          used_percent: Number(rl.secondary.used_percent || 0),
-          window_minutes: Number(rl.secondary.window_minutes || 10080),
-          resets_at: rl.secondary.resets_at ? Number(rl.secondary.resets_at) : null,
-        }
-      : null,
+    primary: clean(rl.primary),
+    secondary: clean(rl.secondary),
     rate_limit_reached_type: rl.rate_limit_reached_type || null,
   };
 }

@@ -153,7 +153,9 @@ async function handleApi(req, res, url, pathname, config, service, sseClients) {
   }
   if (pathname === '/api/state' && req.method === 'GET') {
     return sendJson(res, 200, {
-      ...service.getState(url.searchParams.get('project_id'),url.searchParams.get('view')),
+      ...service.getState(url.searchParams.get('project_id'),url.searchParams.get('view'),{
+        cursor:url.searchParams.get('cursor'),limit:url.searchParams.get('limit'),
+      }),
       token_hint: `Stored in ${config.tokenPath}`,
       mcp_config: buildMcpSnippet(config),
     });

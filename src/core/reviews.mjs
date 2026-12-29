@@ -1,4 +1,6 @@
 // Local projections of existing evidence. Only service.submitReview changes a verdict.
+import { dependencyImpact } from './dashboard.mjs';
+
 const compare=(a,b)=>a.created_at.localeCompare(b.created_at)||(a.task_id<b.task_id?-1:1);
 const firstStage=t=>t.status==='PENDING_REVIEW';
 const activeBuild=t=>['RUNNING','ASSIGNED'].includes(t?.status);
@@ -117,6 +119,26 @@ export class ReviewDesk {
     return packet;
   }
 
+  // Share the exact same evidence sequence, cutoff and tie breakers with the
+  // dashboard. No raw proof needs to be read until the commander opens a batch.
+  orderFinals(finals, impact, now=Date.now()) {
+    const rows=finals.map(t=>{
+      const review=this.last(t,'REVIEW');
+      const at=Date.parse(review?.timestamp||t.updated_at)||0;
+      const n=impact.waiting.get(t.task_id)?.length||0;
+      const cutoff=at+120000;
+      const overdue=at>0 && now>=cutoff;
+      return {id:t.task_id,review_seq:review?.seq,waiting_since:at||null,
+        waiting_dependents:n,decision_ready:impact.ready.get(t.task_id)?.length||0,
+        priority_reason:overdue?'已等至少 2 分钟':n?'有后继等待':'按等待时间',
+        overdue,priority_at:!overdue&&at?cutoff:undefined};
+    });
+    rows.sort((a,b)=>Number(b.overdue)-Number(a.overdue)||
+      (a.overdue?0:b.waiting_dependents-a.waiting_dependents)||
+      (a.waiting_since??Infinity)-(b.waiting_since??Infinity)||a.id.localeCompare(b.id));
+    return rows.map((row,index)=>({...row,review_rank:index+1}));
+  }
+
   // Reading the desk is independent of the event cursor. An older pending decision
   // is still visible after a reconnect or a checkpoint taken ahead of its event.
   read({seat,project_id=null,limit=12,claim=false,task_ids}){
@@ -129,18 +151,10 @@ export class ReviewDesk {
       result.pending_first=rows.filter(firstStage).length;
       result.total=finals.length;
       if(!finals.length)return result;
-      const unlocks=new Map();
-      for(const row of this.store.db.prepare(`SELECT j.value id,count(*) n FROM tasks t
-        JOIN pool_jobs p ON p.task_id=t.task_id AND p.revision=t.revision,
-        json_each(p.request,'$.payload.depends_on') j WHERE t.status='QUEUED' GROUP BY j.value`).all())
-        unlocks.set(row.id,row.n);
-      const ordered=finals.map(t=>({id:t.task_id,n:unlocks.get(t.task_id)||0,
-        at:Date.parse(this.last(t,'REVIEW')?.timestamp||t.updated_at)||0}));
-      const overdue=Date.now()-120000;
-      ordered.sort((a,b)=>Number(b.at<overdue)-Number(a.at<overdue)||
-        (a.at<overdue?0:b.n-a.n)||a.at-b.at||a.id.localeCompare(b.id));
-      result.items=ordered.slice(0,limit).map(({id,n})=>({
-        ...this.packet(this.store.getTask(id)),waiting_dependents:n}));
+      const ordered=this.orderFinals(finals,dependencyImpact(this.store,project_id));
+      result.items=ordered.slice(0,limit).map(({id,...rank})=>({
+        ...this.packet(this.store.getTask(id)),...rank}));
+      result.remaining=result.total-result.items.length;
     }else{
       const own=rows.filter(t=>firstStage(t)&&t.reviewer_id===seat);
       result.total=own.length;
