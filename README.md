@@ -1,6 +1,10 @@
 # CoDot Dashboard v0.3.0
 
-在 Codex 里交代任务，用一个本地看板查看多个项目、执行席和验收进度。支持查看 5 小时和 7 天用量、按项目停工、断线恢复。看板沿用单个本地服务，无需下载 AI 模型。
+在 Codex 里交代任务，用一个本地看板查看多个项目、执行席和验收进度。支持按项目停工、断线恢复和本机 Codex 用量统计。看板通过本地服务协调工作，基础功能无需下载 AI 模型。
+
+> **当前源码新增**　派工预演、逐席停写确认、依赖修订校验、按页读取历史，以及可选的 [DeepSeek-R1 与 DSH 接口](docs/DEEPSEEK.md)。这些功能需要从本分支运行或构建。下方正式版下载仍指向已发布的版本。
+
+[本分支使用要点](#coordination) · [MCP 工具索引](docs/MCP.md) · [模型接入指南](docs/DEEPSEEK.md) · [从源码构建](#build-from-source)
 
 ### [下载 Windows 正式版 ↓](https://github.com/25121596/CoDot-Dashboard/releases/latest)
 
@@ -28,6 +32,33 @@
 
 [协作宪章](CHARTER.md) · [架构说明](docs/ARCHITECTURE.md)
 
+<a id="coordination"></a>
+
+## 本分支使用要点
+
+**先核对项目和派工计划。** 用 `codot_connect` 或 `codot_save_project` 登记项目，派工时显式传 `project_id`。CLI 支持 `--project`。未知标志、未登记项目和相互冲突的路径会被拒绝。项目改址后使用新任务 ID，原单仍保留历史路径。
+
+1. 将下方批量示例保存为 `batch.json`，先运行 `node src/cli.mjs preview --file batch.json` 或调用 `codot_preview_batch`。查看任务的项目、工作目录、排队原因和可选首验席。预演不派单，实际结果会随席位状态变化。
+2. 用 `codot_create_batch` 正式提交。一张单指定多人时，每位执行者分别提交 `RESULT`，交齐后统一首验。需要动用全部六席时，将五个独立输入和一个集成任务拆成六张单。预留独立审核人。
+3. 对可重试的创建请求提供稳定的 `message_id`，CLI 用 `--message-id`。重试保留原参数和 ID。改变目标或主动发起下一修订时使用新 ID。
+4. 普通 `depends_on` 等待上游终审，并保存上游修订。若仅要求先后顺序，可设 `dependency_mode="order_only"`。上游取消会提示受影响的普通下游，指挥端可重建上游、替换依赖或单独取消下游。
+
+**写入范围与停工。** `allowed_paths` 和 `track_outputs` 都参与跨项目冲突检查。目录、通配符、已解析路径和同名 `resource_locks` 会影响能否并行。收到 `CANCEL` 后先停止写入和相关子进程。已开始工作的执行席可能继续占用路径和资源，超时提醒不会替代停写确认。
+
+```sh
+node src/cli.mjs pending-stops --project demo
+# 实际核实写入停止后，用返回的任务、修订和席位替换示例值
+node src/cli.mjs confirm-stopped --project demo --task export-1 --rev 1 --seat worker-2 --from worker-2 --stopped
+```
+
+对应 MCP 工具为 `codot_pending_stops` 和 `codot_confirm_stopped`。执行席可以确认自己已停止，指挥端可以在核实后代为确认。暂停期间仍可确认。服务重启后继续保留未确认的占用。
+
+**验收与返工。** 终审收件箱与总览按相同顺序选取本批任务。用 `codot_detail` 传入项目、任务和当前修订，核对验收条件、每席原始风险、产物、首验意见和终审证据。`require_evidence=true` 要求提交可核对的证据或通过已跟踪输出的检查。指挥端处理已升级的任务时，明确提交 `REWORK`、当前 `revision` 和升级记录的 `review_seq`。
+
+**在线与用量。** 连接、派发、接单和报告进度分别统计。项目的 `require_online` 与 `require_review_online` 可独立设置，任务可显式覆盖。默认允许文件收件箱。启用后需要相应的在线席位。Codex 配额以实际采样窗口为准，本机日志可能包含其他会话。执行端用量来自各自回执，缺失和过期会单独标记。两者都不能推算 Dot 账户余额。
+
+**历史与导出。** 「任务与日志」保留当前任务并按页读取历史，每页默认 20 条。`GET /api/state?view=classic&project_id=demo&limit=20` 的 `history.next_cursor` 用作下一页的 `cursor`。切换项目时重置游标。完整导出独立于可见页，不带 `view` 的状态查询保留兼容行为。
+
 ---
 
 ## 0.3.0 轻量看板与协作恢复
@@ -48,7 +79,7 @@
 |均衡 balanced|6|12|默认项目加 100 分，有空位时承接其他项目|
 |节能 eco|3|3|仅向默认项目新派执行任务，继续处理待验成果|
 
-在项目视图中打开「项目配额」设置执行席上限、优先保障数及优先级。保障是优先分配可用席位，允许借用，不会越过技能、依赖、路径或资源锁限制。首验按负载在 1–3 席之间动态分配，集成任务使用常规执行席。看板继续只管理调度策略与停工，派工通过 Codex。
+在项目视图中打开「配额与在线要求」，设置执行席上限、优先保障数、优先级与在线要求。保障是优先分配可用席位，允许借用，不会越过技能、依赖、路径或资源锁限制。首验按负载在 1–3 席之间动态分配，集成任务使用常规执行席。看板继续只管理调度策略与停工，派工通过 Codex。
 
 ### 批量派工与联合集成
 
@@ -68,7 +99,7 @@
 
 - `codot_review_claim` 传入 task_id、revision、seat 和最新 REVIEW_REQUEST 的 request_seq（使用 standby 的 request_seq，提醒消息的 next_seq 仅用于续读）。action 为 claim 时认领或续期 10 分钟，release 时主动释放。长任务须在到期前续期。失去资格、到期或释放后可重新派发。读取通知本身不会代替确认。
 - `codot_review_batch` 传入 from 和 reviews，按当前队首顺序逐条提供 task_id、revision、verdict 和证据。逐条检查返回值，部分成功时仅重试未通过的项。指挥端使用独立的终审调用。
-- `codot_speed` 设置 mode，或传入 project_id、priority、min、max。使用 `codot_status` 检查 speed 和项目列表。
+- `codot_speed` 设置 mode，或传入 project_id、priority、min、max、require_online、require_review_online。使用 `codot_status` 检查 speed 和项目列表。
 - 对应 HTTP POST 接口为 `/api/batch`、`/api/review-claim`、`/api/review-batch`、`/api/speed`。升级后重启后台与 MCP 连接以载入新工具。
 
 ## 多项目管理与调度
@@ -110,7 +141,7 @@ curl -fsSL https://github.com/25121596/CoDot-Dashboard/releases/latest/download/
 curl -fsSL https://github.com/25121596/CoDot-Dashboard/releases/latest/download/install.sh | sh
 ```
 
-Debian / Ubuntu 用户也可以从 [Release](https://github.com/25121596/CoDot-Dashboard/releases/latest) 下载 `codot-dashboard_<版本>_all.deb`，在下载目录运行 `sudo apt install ./codot-dashboard_*_all.deb`。系统需提供满足版本要求的 `nodejs` 软件包。安装后从应用菜单或运行 `codot ui` 打开看板。如需配置 Codex MCP，请用普通用户运行 `codot mcp-install`。
+[v0.3.0 的发布附件](https://github.com/25121596/CoDot-Dashboard/releases/tag/v0.3.0) 提供通用压缩包和安装脚本。Debian / Ubuntu 用户可从源码构建 `.deb`。后续版本请检查相应发布页的附件。获得本地包后可用 `sudo apt install ./codot-dashboard_*_all.deb` 安装，系统需提供满足版本要求的 `nodejs` 软件包。安装后从应用菜单或运行 `codot ui` 打开看板。如需配置 Codex MCP，请用普通用户运行 `codot mcp-install`。
 
 在 Linux 上安装 Node.js 和 `dpkg-deb` 后，运行 `./scripts/build-linux.sh` 即可在 `dist/linux/` 构建上述 deb 和 `codot-v<版本>-universal.tar.gz`。解压通用包后，在解压出的项目目录运行 `./scripts/install.sh --local`。
 
@@ -131,7 +162,9 @@ codot              # 启动服务并打开独立仪表盘窗口（无头环境�
 codot tray         # 启动系统托盘 App（Linux/Windows）并托管后台服务
 codot serve        # 仅启动无头后台守护进程（127.0.0.1:4782）
 codot mcp-install  # 自动安全写入 [mcp_servers.codot]
-codot usage        # 查看本机真实 Codex Tokens 与 5h/7d 配额
+codot usage        # 查看本机全部 Codex 会话的用量与实际采样窗口
+codot deepseek status --provider r1    # 列出本机已安装的 R1 模型
+codot deepseek status --provider dsh   # 检查连接，不唤醒会话
 codot heartbeat --agent worker-2 --scope other --activity "处理其他项目"
 codot charter      # 查看当前受管宪章版本与 SHA-256
 codot update check # 检查 GitHub Release 更新
@@ -145,11 +178,13 @@ codot doctor       # 环境、浏览器、托盘、systemd 与服务体检
 ## 从源码构建与发布
 
 ```powershell
-npm test                                                         # 运行全部测试
+npm test                                                         # 源码包含可选执行端时一并测试
+npm run test:ci                                                  # 要求完整源码并检查 MCP 文档
+npm run docs:mcp                                                 # 工具定义变化后更新索引
 powershell -ExecutionPolicy Bypass -File .\scripts\build-installer.ps1  # 构建 CoDot.exe + zip + CoDot-Setup.exe
 ```
 
-双击 `dist/CoDot-Setup-v0.3.0.exe` 安装本地构建。维护者推送匹配版本号的标签时，GitHub Actions 会自动发布。
+从源码启动看板可运行 `node src/cli.mjs ui`。Windows 安装包位于 `dist/`，文件名沿用 `package.json` 中的版本号。拉取请求在 Windows 和 Linux 分别运行 Node.js 22.13.0、24.x 的回归测试。发布工作流由维护者另行触发。
 
 ## License
 
@@ -172,4 +207,4 @@ MIT — 见 [LICENSE](LICENSE)。
 - MCP：codot_create_task 支持 priority（0—100）、difficulty（1—5）、required_tags、depends_on、supports（被支援的受阻单号）。支援须单独授权，不自动拆分或扩大写入范围。依赖须终审 DONE。队列每等待一分钟加一分，受阻支援加20分。先按可用性、硬标签和难度筛选，再按关键词匹配、历史派单数和上次使用顺序分配。
 - codot_pool 查询调度原因；codot_pool_profile 调整能力。CLI 示例：node src/cli.mjs pool，node src/cli.mjs profile --agent worker-2 --tags code,python --max 5，node src/cli.mjs assign --objective demo --tags code --priority 30。
 - QUEUED 时 message 为 null，真正出队才生成 ASSIGN。按最新 REVIEW_REQUEST 领取首验；实际执行仍需代理监听。
-- 看板默认展开最近完成的 5 条。清除仅隐藏当前浏览器里的 DONE 修订，可恢复；不删除审计记录、其他状态或后续新修订。
+- 看板默认展开当前页最近完成的 5 条。隐藏操作只影响当前浏览器的本页 DONE 修订，可随时恢复，审计记录和后续新修订保留。

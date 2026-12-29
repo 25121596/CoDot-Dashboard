@@ -39,7 +39,7 @@ export const TOOLS = [
   },
   {
     name: 'codot_create_task',
-    description: 'Dispatch a new ASSIGN task (or new revision) through the CoDot local relay.',
+    description: 'Queue an assignment or a new revision in a registered project. Use a stable message_id for the same request. Each assignee must deliver separately. Allow an independent first reviewer. Use codot_preview_batch to check eligibility and conflicts.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -67,7 +67,7 @@ export const TOOLS = [
   },
   {
     name: 'codot_send_message',
-    description: 'Send one CoDot envelope. Report STOPPED with the exact revision only after all writing has ceased.',
+    description: 'Send one CoDot envelope. Dedicated model assignments require the exact payload.model on ACK and RESULT. Report STOPPED with the exact revision and payload.stopped=true only after all writing has ceased.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -77,7 +77,9 @@ export const TOOLS = [
         message_id:{type:'string'},project_id:{type:'string'},
         from: { type: 'string' },
         to: { type: 'array', items: { type: 'string' } },
-        payload: { type: 'object', properties: { block_kind: {type:'string',enum:['ERROR','AWAITING_EVIDENCE']} }, additionalProperties:true },
+        payload: { type: 'object', properties: { block_kind: {type:'string',enum:['ERROR','AWAITING_EVIDENCE']},
+          model:{type:'string'},evidence:{type:'string'},risks:{type:'string'},seat:{type:'string'},stopped:{type:'boolean'}
+        }, additionalProperties:true },
       },
       required: ['task_id', 'type', 'from', 'to'],
     },

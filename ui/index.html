@@ -78,7 +78,7 @@
       <span id="sync-message"></span> <button type="button" id="sync-retry" class="btn btn-sm">立即重试</button>
     </div>
     <div id="paused-banner"   class="banner banner-warn hidden">
-      CoDot 模式当前已关闭（<strong>OFF</strong>）：已暂停新任务派工，仅保留状态监测与 <code>CANCEL</code> 终止信号。
+      CoDot 模式已关闭（<strong>OFF</strong>）。已暂停派工，仍可查看状态、终止任务和确认停写。
     </div>
 
     <div id="conflict-banner" class="banner banner-danger hidden"></div>
@@ -140,6 +140,9 @@
             <option value="RESULT">RESULT</option>
             <option value="REVIEW">REVIEW</option>
             <option value="CANCEL">CANCEL</option>
+            <option value="STOP_REQUEST">STOP_REQUEST</option>
+            <option value="STOPPED">STOPPED</option>
+            <option value="STOP_TIMEOUT">STOP_TIMEOUT</option>
           </select>
         </div>
         <div id="feed-list" class="feed-list"></div>

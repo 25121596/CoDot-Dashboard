@@ -583,6 +583,7 @@ Usage:
       [--task ID] [--revision N] [--message-id KEY] [--depends ID,ID] [--dependency-mode revision|order_only]
       [--track-inputs FILES] [--track-outputs FILES] [--resource-locks NAMES] [--require-evidence]
       [--require-online] [--require-review-online]  Use =false to override a project default
+      [--model EXACT_ID] [--allow-remote]  Authorize a remote executor only with explicit permission
   codot report --task TASK-001 --rev 1 --type RESULT --from worker-2 --evidence "..." [--to commander,relay]
       [--model EXACT_ID]  Required for ACK and RESULT on dedicated model assignments
   codot review --task TASK-001 --revision 1 --verdict PASS|REWORK|ESCALATE [--from commander] [--review-seq N]
