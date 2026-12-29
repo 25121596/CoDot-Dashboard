@@ -1,6 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import {execFile} from 'node:child_process';
+import fs from 'node:fs';
 import http from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
+import {promisify} from 'node:util';
 import {deepseek} from '../src/adapters/deepseek.mjs';
 
 const config={dataDir:'isolated-test-install'};
@@ -31,6 +36,66 @@ async function listen(t,handle) {
 
 const frame=(id,result)=>({jsonrpc:'2.0',id,result:{isError:!result.ok,content:[{type:'text',text:JSON.stringify(result)}]}});
 const bind=(t,url)=>env(t,'DSH_CODEX_BRIDGE_URL',url+'/codex-bridge/secret-sample/mcp');
+
+test('MCP recovers an asynchronous DSH answer after restart through data directory aliases without leaking credentials',async t=>{
+  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'codot-dsh-'));
+  t.after(()=>fs.rmSync(dir,{recursive:true,force:true,maxRetries:3}));
+  const bridge=path.join(dir,'.dsh','codex-bridge');
+  fs.mkdirSync(bridge,{recursive:true});
+  let id;
+  const {url,calls}=await listen(t,(body,req)=>{
+    if(req.url==='/api/health')return {ok:true,codot_enabled:true};
+    if(body.params.name==='dsh_send_message'){
+      id=body.params.arguments.task_id;
+      return frame(body.id,{ok:true,status:'running',task_id:id,delivered:true});
+    }
+    return frame(body.id,{ok:true,link:{sessionId:'private-session'},recent:[{text:'private-history'}],
+      task:{id,direction:'to_harness',status:'completed',result:'late answer'}});
+  });
+  const port=new URL(url).port;
+  const state={port:Number(port),token:'synthetic-bridge-token'};
+  fs.writeFileSync(path.join(bridge,'state.json'),'\uFEFF'+JSON.stringify(state));
+  const entry=path.resolve(import.meta.dirname,'../src/cli.mjs');
+  const execute=promisify(execFile);
+  // Each request starts a new process. Only the fake bridge retains the answer.
+  const rpc=async(dataDir,action,args)=>{
+    const request=execute(process.execPath,[entry,'mcp'],{cwd:dir,windowsHide:true,timeout:15000,env:{
+      HOME:dir,USERPROFILE:dir,CODEX_HOME:dir,TMP:dir,TEMP:dir,TMPDIR:dir,LOCALAPPDATA:dir,APPDATA:dir,
+      CODOT_PORT:port,CODOT_DATA_DIR:dataDir,CODOT_TOKEN:'synthetic-relay-token',
+    }});
+    request.child.stdin.end(JSON.stringify({jsonrpc:'2.0',id:1,method:'tools/call',
+      params:{name:'codot_deepseek_'+action,arguments:args}})+'\n');
+    const {stdout,stderr}=await request;
+    assert.doesNotMatch(stdout+stderr,/synthetic-bridge-token|synthetic-relay-token|private-session|private-history/);
+    const response=JSON.parse(stdout);
+    assert.equal(response.id,1);
+    assert.ok(!response.result.isError,response.result.content[0].text);
+    return JSON.parse(response.result.content[0].text);
+  };
+  const data=path.join(dir,'data');
+  const alias=path.join(dir,'alias');
+  const lookup={provider:'dsh',request_id};
+  assert.deepEqual(await rpc(data,'ask',{...dsh,timeout_seconds:0}),{...lookup,status:'running',check_status:true});
+  fs.symlinkSync(data,alias,process.platform==='win32'?'junction':'dir');
+  const answer={...lookup,status:'completed',answer:'late answer'};
+  const aliases=[alias];
+  if(process.platform==='win32')aliases.push(path.join(dir,'DATA'));
+  for(const name of aliases)assert.deepEqual(await rpc(name,'status',lookup),answer);
+  assert.deepEqual(await rpc(path.join(dir,'other'),'status',lookup),{...lookup,status:'unknown_task'});
+  const [health,send,...reads]=calls;
+  assert.equal(health.path,'/api/health');
+  assert.equal(health.auth,'Bearer synthetic-relay-token');
+  assert.equal(send.body.params.name,'dsh_send_message');
+  assert.deepEqual(send.body.params.arguments,{task_id:id,text:dsh.text});
+  assert.equal(reads.length,aliases.length+1);
+  for(const call of [send,...reads]){
+    assert.equal(call.path,'/codex-bridge/synthetic-bridge-token/mcp');
+    assert.equal(call.auth,undefined);
+  }
+  for(const read of reads)assert.equal(read.body.params.name,'dsh_status');
+  for(const read of reads.slice(0,-1))assert.deepEqual(read.body.params.arguments,{task_id:id});
+  assert.notEqual(reads.at(-1).body.params.arguments.task_id,id);
+});
 
 test('DSH uses a stable ID and reads a late answer without resending or exposing bridge history',async t=>{
   let id;
@@ -107,6 +172,18 @@ test('loopback R1 uses a local installed tag and reports only the final answer a
   assert.equal(calls.filter(c=>c.path==='/api/chat').length,1);
   assert.deepEqual(calls.at(-1).body.messages,[{role:'user',content:r1.text}]);
   assert.equal(calls.at(-1).auth,undefined);
+});
+
+test('Ollama R1 rejects a missing or changed model and partial answers even on HTTP success',async t=>{
+  let reply;
+  const {url}=await listen(t,(_,req)=>req.url==='/api/tags'?{models:[{name:r1.model}]}:reply);
+  env(t,'CODOT_R1_ENDPOINT',url+'/api/chat');
+  const partial={message:{content:'partial'},done:true};
+  for(reply of [partial,{...partial,model:'another'}])await assert.rejects(run(r1),/Unexpected response model/);
+  for(const failure of [{error:'interrupted'},{done_reason:'error'},{done:false}]){
+    reply={...partial,model:r1.model,...failure};
+    await assert.rejects(run(r1),/generation error|did not finish normally/i);
+  }
 });
 
 test('R1 chat-completions validates the returned ID, never forwards credentials on redirect and hides reasoning',async t=>{

@@ -1,8 +1,13 @@
 import assert from 'node:assert/strict';
+import { execFile, spawn } from 'node:child_process';
+import { once } from 'node:events';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { createInterface } from 'node:readline';
 import test from 'node:test';
+import { promisify } from 'node:util';
+import { createCodotServer } from '../src/adapters/server.mjs';
 import { loadOrCreateConfig } from '../src/core/config.mjs';
 import { classifyBlockKind, matchTagsScore } from '../src/core/scheduler.mjs';
 import { CodotService } from '../src/core/service.mjs';
@@ -515,23 +520,42 @@ scenario('cancelled component releases siblings and blocked rework binds the new
   assert.notEqual(d.getTask('D').reviewer_id,'waiting');
 });
 
-scenario('MCP stdio reaches isolated batch, claim and review HTTP routes',async({s,d,config,send})=>{
-  const {createCodotServer}=await import('../src/adapters/server.mjs');
-  const {spawn}=await import('node:child_process');
-  const {createInterface}=await import('node:readline');
-  const {fileURLToPath}=await import('node:url');
-  const server=createCodotServer(config,s);
-  await new Promise(r=>server.listen(0,'127.0.0.1',r));
-  const processChild=spawn(process.execPath,[fileURLToPath(new URL('../src/cli.mjs',import.meta.url)),'mcp',
-    '--data-dir',config.dataDir,'--port',String(server.address().port)],{windowsHide:true});
-  const lines=createInterface({input:processChild.stdout})[Symbol.asyncIterator]();
-  const call=async(name,args)=>{
-    processChild.stdin.write(JSON.stringify({id:1,method:'tools/call',params:{name,arguments:args}})+'\n');
-    const {result}=JSON.parse((await lines.next()).value);
-    assert.ok(!result.isError,result.content[0].text);
-    return JSON.parse(result.content[0].text);
-  };
-  try {
+function transportScenario(name,check) {
+  scenario(name,async fixture=>{
+    const {config,s,dir}=fixture;
+    const entry=path.resolve(import.meta.dirname,'../src/cli.mjs');
+    const server=createCodotServer(config,s);
+    server.listen(0,'127.0.0.1');
+    await once(server,'listening');
+    const flags=['--data-dir',config.dataDir,'--port',String(server.address().port)];
+    const options={cwd:dir,windowsHide:true,timeout:30000,env:{
+      HOME:dir,USERPROFILE:dir,CODEX_HOME:dir,TMP:dir,TEMP:dir,TMPDIR:dir,LOCALAPPDATA:dir,APPDATA:dir,
+      CODOT_TOKEN:config.token,
+    }};
+    const execute=promisify(execFile);
+    const cli=async(...args)=>JSON.parse((await execute(process.execPath,[entry,...args,...flags],options)).stdout);
+    const child=spawn(process.execPath,[entry,'mcp',...flags],options);
+    const closed=once(child,'close');
+    const lines=createInterface({input:child.stdout})[Symbol.asyncIterator]();
+    let id=0;
+    const call=async(name,args)=>{
+      child.stdin.write(JSON.stringify({jsonrpc:'2.0',id:++id,method:'tools/call',params:{name,arguments:args}})+'\n');
+      const response=JSON.parse((await lines.next()).value);
+      assert.equal(response.id,id);
+      assert.ok(!response.result.isError,response.result.content[0].text);
+      return JSON.parse(response.result.content[0].text);
+    };
+    try { await check({...fixture,call,cli}); }
+    finally {
+      child.stdin.end();
+      server.close();
+      server.closeAllConnections();
+      await closed;
+    }
+  });
+}
+
+transportScenario('MCP stdio reaches isolated batch, claim and review HTTP routes',async({d,config,send,call})=>{
     assert.equal((await call('codot_speed',{mode:'turbo'})).batch,24);
     const connect=await call('codot_connect',{workspace_root:config.workspaceRoot});
     assert.equal(connect.project_id,'art-proj');
@@ -567,5 +591,56 @@ scenario('MCP stdio reaches isolated batch, claim and review HTTP routes',async(
     assert.equal(batch.events[0].status,'PENDING_FINAL');
     const inbox=await call('codot_review_inbox',{seat:'commander',project_id:'art-proj',task_ids:['A']});
     assert.equal(inbox.items[0].review_seq,batch.events[0].next_seq);
-  } finally { processChild.stdin.end();server.closeAllConnections();server.close(); }
 });
+
+transportScenario('CLI and MCP preview without dispatch and retain cross-project locks until every writer stops',
+  async({d,dir,config,workspace,call,cli})=>{
+    const team=['worker-2','worker-3'];
+    await call('codot_save_project',{project_id:'other',workspace_root:workspace,make_default:false});
+    const tasks=[
+      {task_id:'A',objective:'work',assignees:team,allowed_paths:['shared*.txt'],track_outputs:['shared.txt'],resource_locks:['gpu']},
+      job('B','worker-4',{project_id:'other',allowed_paths:['shared.txt']}),
+      job('C','worker-5',{project_id:'other',resource_locks:['GPU']}),
+    ];
+    const file=path.join(dir,'batch.json');
+    fs.writeFileSync(file,'\uFEFF'+JSON.stringify({tasks}));
+    const spool=()=>fs.readdirSync(config.spoolDir,{recursive:true}).sort();
+    const before=spool();
+    const preview=await cli('preview','--file',file);
+    assert.deepEqual(await call('codot_preview_batch',{tasks}),preview);
+    assert.deepEqual(preview.tasks.map(t=>t.status),['ASSIGNED','QUEUED','QUEUED']);
+    assert.deepEqual(d.listTasks(),[]);
+    assert.equal(d.getLatestSeq(),0);
+    assert.deepEqual(spool(),before);
+
+    await call('codot_create_batch',{tasks});
+    const task={task_id:'A',revision:1};
+    for(const from of team)await call('codot_send_message',{...task,type:'ACK',from,to:['commander'],payload:{}});
+    const cancel=await call('codot_cancel_task',task);
+    assert.deepEqual(cancel.message.payload.stop_required,team);
+    const pending=await cli('pending-stops','--project',config.projectId);
+    assert.deepEqual(pending,await call('codot_pending_stops',{project_id:config.projectId}));
+    assert.deepEqual(pending.map(h=>h.seat),team);
+    assert.deepEqual(await call('codot_pending_stops',{project_id:'other'}),[]);
+    assert.deepEqual(await cli('pending-stops','--project','other'),[]);
+
+    const confirm=rev=>cli('confirm-stopped','--task','A','--project',config.projectId,'--rev',rev,
+      '--seat',team[0],'--from','commander','--stopped');
+    await assert.rejects(confirm('2'),/correct project and revision/i);
+    assert.deepEqual(d.pendingStops(),pending);
+    const first=await confirm('1');
+    assert.equal(first.duplicate,false);
+    assert.deepEqual(first.pending_stops.map(h=>h.seat),[team[1]]);
+    const statuses=()=>['B','C'].map(id=>d.getTask(id).status);
+    assert.deepEqual(statuses(),['QUEUED','QUEUED']);
+    const last=await call('codot_confirm_stopped',{...task,project_id:config.projectId,seat:team[1],from:team[1],stopped:true});
+    assert.equal(last.duplicate,false);
+    assert.deepEqual(statuses(),['ASSIGNED','ASSIGNED']);
+    const seq=d.getLatestSeq();
+    const replay=await confirm('1');
+    assert.equal(replay.duplicate,true);
+    assert.equal(replay.message.seq,first.message.seq);
+    assert.equal(d.getLatestSeq(),seq);
+    assert.deepEqual(await cli('pending-stops'),[]);
+    assert.deepEqual(d.listMessages({type:'ASSIGN'}).map(m=>m.task_id).sort(),['A','B','C']);
+  });
