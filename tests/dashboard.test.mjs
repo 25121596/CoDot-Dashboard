@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
+import { setImmediate as settle } from 'node:timers/promises';
 import { createCodotServer } from '../src/adapters/server.mjs';
 import { loadOrCreateConfig } from '../src/core/config.mjs';
 import { CodotService } from '../src/core/service.mjs';
@@ -19,7 +20,7 @@ function env(t) {
   t.after(()=>{s.stopBackgroundLoop();d.close();fs.rmSync(root,{recursive:true,force:true})});
   const create=(task_id,extra={})=>s.createTask({task_id,assignees:['worker-2'],objective:'work',
     allowed_paths:[task_id],acceptance:['verify output'],...extra});
-  const send=(task_id,type,payload={})=>s.sendMessage({type,task_id,from:'worker-2',revision:1,
+  const send=(task_id,type,payload={},from='worker-2')=>s.sendMessage({type,task_id,from,revision:1,
     to:['commander'],payload});
   const pending=(id,extra={})=>{
     create(id,extra);
@@ -67,6 +68,21 @@ test('progress alone does not invent acceptance or mark a seat as executing',t=>
   const home=s.getState(null,'home').flow;
   assert.equal(seatCounts(home.seats).executing,0);
   assert.match(home.items[0].reason,/缺少接单回执/);
+});
+
+test('per-task online review overrides the project default in both dashboard views',t=>{
+  const {s,create,send}=env(t);
+  for(const online of [true,false]){
+    const id=online?'strict':'file';
+    s.configureSpeed({project_id:'sample',require_review_online:!online});
+    create(id,{require_review_online:online});
+    send(id,'RESULT',{evidence:'ready'});
+    const home=s.getState('sample','home').flow.items.find(x=>x.id===id);
+    const classic=s.getState('sample','classic').tasks.find(x=>x.task_id===id);
+    assert.equal(home.reason,classic.hint);
+    assert.match(home.reason,/在线独立首验席/);
+    assert.equal(home.reason.includes('文件收件箱'),!online);
+  }
 });
 
 test('cancelled upstream remains visible and two prerequisites are not counted as immediate dispatches',t=>{
@@ -156,6 +172,47 @@ test('quota windows use actual timestamps and durations, including secondary-onl
   assert.equal(expired.percent,null);
   assert.equal(expired.value,'已过期');
   assert.equal(quotaWindows(s.getState(null,'home').codex_usage)[0].value,'已过期');
+});
+
+test('invalid usage records preserve cumulative samples and leave the response ID available for a correction',t=>{
+  const {s,sessionsDir}=env(t);
+  fs.mkdirSync(sessionsDir);
+  const append=(type,payload)=>{
+    fs.appendFileSync(path.join(sessionsDir,'usage.jsonl'),JSON.stringify({type,payload,timestamp:new Date().toISOString()})+'\n');
+    return s.getCodexUsage({force:true});
+  };
+  const report=usage=>append('token_usage_record',{response_id:'repair',usage});
+  assert.equal(todayTokens(append('token_usage_record',{usage:{}})),'未采样');
+  append('event_msg',{type:'token_count',info:{total_token_usage:{total_tokens:94}}});
+  for(const total_tokens of [undefined,null,-1,1.5,false,'42']){
+    assert.equal(report({total_tokens}).all_time.total_tokens,94);
+  }
+  assert.equal(todayTokens(report({total_tokens:0})),'0');
+  assert.equal(report({total_tokens:41}).all_time.calls,1);
+  const next=append('token_usage_record',{response_id:'next',usage:{input_tokens:17,output_tokens:4}});
+  assert.equal(next.all_time.total_tokens,21);
+});
+
+test('a same-size session log rewrite replaces both token totals and the displayed quota',t=>{
+  const {s,sessionsDir}=env(t);
+  fs.mkdirSync(sessionsDir);
+  const file=path.join(sessionsDir,'usage.jsonl'),timestamp=new Date().toISOString();
+  function write(total_tokens,used_percent){
+    const payload={type:'token_count',info:{total_token_usage:{total_tokens}},
+      rate_limits:{primary:{window_minutes:60,used_percent}}};
+    fs.writeFileSync(file,JSON.stringify({type:'event_msg',timestamp,payload})+'\n');
+  }
+  const read=()=>{
+    const usage=s.getCodexUsage({force:true});
+    return [usage.all_time.total_tokens,quotaWindows(usage)[0].percent];
+  };
+  write(15,21);
+  assert.deepEqual(read(),[15,21]);
+  const {size,mtimeMs}=fs.statSync(file);
+  write(26,89);
+  fs.utimesSync(file,new Date(),new Date(mtimeMs+3000)); // Force a change even on coarse clocks.
+  assert.equal(fs.statSync(file).size,size);
+  assert.deepEqual(read(),[26,89]);
 });
 
 test('worker usage is independent from local session logs, including missing values, explicit zero and coverage',t=>{
@@ -275,6 +332,43 @@ test('classic pages are stable on ties and inserts, scoped, and omit full eviden
   } finally { server.closeAllConnections();server.close(); }
 });
 
+test('a dependency without tracked files still pins its parent revision',t=>{
+  const {s,create,pending}=env(t);
+  pending('basis');
+  s.submitReview('basis',{verdict:'PASS'});
+  create('consumer',{depends_on:['basis']});
+  const html=verificationHTML(s.taskDetail({task_id:'consumer'}),String,String);
+  assert.match(html,/basis · r1 · 仅跟踪修订/);
+  assert.doesNotMatch(html,/仅排序/);
+});
+
+test('verification shows the only qualifying final evidence alongside distinct review notes',t=>{
+  const {s,d,create,send}=env(t);
+  create('release',{require_evidence:true});
+  send('release','RESULT',{risks:'check manually'});
+  s.submitReview('release',{from:d.getTask('release').reviewer_id,verdict:'PASS',notes:'initial check'});
+  const render=()=>verificationHTML(s.taskDetail({task_id:'release'}),String,String);
+  assert.match(render(),/缺少必需证据/);
+  s.submitReview('release',{verdict:'PASS',evidence:'signed audit',notes:'ready to ship'});
+  const html=render();
+  assert.doesNotMatch(html,/缺少必需证据/);
+  for(const text of ['initial check','signed audit','ready to ship'])assert.ok(html.includes(text),text);
+});
+
+test('executor and model remain visible for contributions outside the recent message history',t=>{
+  const {s,d,create,send}=env(t);
+  const assignees=['worker-2','worker-3','worker-4','worker-5','worker-6'];
+  create('team',{assignees});
+  for(const seat of assignees){
+    send('team','RESULT',{evidence:'done',executor:'runtime-'+seat,model:'model-'+seat},seat);
+  }
+  s.submitReview('team',{from:d.getTask('team').reviewer_id,verdict:'PASS'});
+  s.submitReview('team',{verdict:'PASS'});
+  const detail=s.taskDetail({task_id:'team'});
+  const html=verificationHTML(detail,String,String);
+  for(const seat of assignees)assert.ok(html.includes('runtime-'+seat+' / model-'+seat),seat);
+});
+
 test('verification keeps original risks, all acceptance items and the correct revision; task links stay safe',()=>{
   const task={task_id:'detail',project_id:'sample',revision:2,workspace_root:'project',
     last_review_by:'worker-3',last_review_verdict:'PASS',risks:'',status:'PENDING_FINAL'};
@@ -296,13 +390,99 @@ test('verification keeps original risks, all acceptance items and the correct re
     'https://example.org/#token=private','https://example.org/?api_key=key'])assert.equal(taskUrl(link),null);
 });
 
-test('home renders a second review batch, graph retains cancelled nodes and performance distinguishes missing values',async t=>{
+function browserGlobals(t){
   const saved=new Map();
-  const set=(key,value)=>{
+  t.after(()=>{for(const [key,prop] of saved)if(prop)Object.defineProperty(globalThis,key,prop);else delete globalThis[key]});
+  return (key,value)=>{
     saved.set(key,Object.getOwnPropertyDescriptor(globalThis,key));
     Object.defineProperty(globalThis,key,{value,configurable:true});
   };
-  t.after(()=>{for(const [key,prop] of saved)if(prop)Object.defineProperty(globalThis,key,prop);else delete globalThis[key]});
+}
+
+// Boot the real UI with in-process service responses. Each test gets fresh module state.
+async function dashboard(t,s,view){
+  const set=browserGlobals(t),elements=new Map(),listeners={};
+  const $=id=>{
+    if(!elements.has(id))elements.set(id,{
+      options:[],classList:{toggle(){},add(){},remove(){},contains:()=>true},
+      querySelector:()=>null,querySelectorAll:()=>[],contains:()=>false,setAttribute(){},
+      replaceChildren(...children){this.options=children;this.innerHTML=''},
+    });
+    return elements.get(id);
+  };
+  const session={flowTab:view,codot_token:'fixture',codot_project:'sample'};
+  set('window',{location:{}});
+  set('sessionStorage',{getItem:key=>session[key]});
+  set('localStorage',{getItem:()=>null});
+  set('document',{getElementById:$,querySelector:$,querySelectorAll:()=>[],
+    addEventListener(type,fn){listeners[type]=fn}});
+  set('Option',class {constructor(label,value){this.textContent=label;this.value=value}});
+  set('EventSource',class extends EventTarget {static OPEN=1;readyState=1});
+  set('setTimeout',()=>{}); // Only explicit retries advance the test.
+  const request=t.mock.method(globalThis,'fetch',async (url,{body})=>{
+    const {pathname,searchParams}=new URL(url,'http://localhost');
+    const {project_id,view,cursor}=Object.fromEntries(searchParams);
+    if(pathname==='/api/state')return Response.json(s.getState(project_id,view,{cursor,limit:1}));
+    if(pathname==='/api/detail'){
+      try{return Response.json(s.taskDetail(JSON.parse(body)))}
+      catch(err){return Response.json({error:err.code,message:err.message},{status:err.status})}
+    }
+    assert.fail('Unexpected dashboard request '+pathname);
+  });
+  await import('../ui/app.js?'+encodeURIComponent(t.name));
+  await settle();
+  return {$,request,click:listeners.click};
+}
+
+test('a 503 on next or previous leaves history on the displayed page until a successful retry',async t=>{
+  const {s,create}=env(t);
+  for(const id of ['older','recent']){create(id);s.cancelTask(id)}
+  const {$,request}=await dashboard(t,s,'classic');
+  async function turn(direction,page,fail=false){
+    if(fail)request.mock.mockImplementationOnce(async()=>Response.json({},{status:503}));
+    $('history-'+direction).onclick();
+    await settle();
+    assert.equal($('sync-notice').hidden,!fail);
+    assert.equal($('history-page').textContent,'历史第 '+page+' 页');
+    assert.equal($('history-prev').disabled,page===1);
+    assert.equal($('history-next').disabled,page===2);
+    assert.match($('kanban-board').innerHTML,page===1?/recent/:/older/);
+  }
+  await turn('next',1,true);
+  await turn('next',2);
+  await turn('prev',2,true);
+  await turn('prev',1);
+});
+
+test('an old graph card cannot offer cancellation of the next revision until explicitly reopened',async t=>{
+  const {s,pending,create}=env(t);
+  pending('repeat');
+  const {$,request,click}=await dashboard(t,s,'graph');
+  const tag=$('flow-content').innerHTML.match(/<[^>]+data-task-id="repeat"[^>]*>/)?.[0];
+  assert.ok(tag,'the graph has a clickable task');
+  const attrs=Object.fromEntries([...tag.matchAll(/(data-[\w-]+)="([^"]*)"/g)].map(([,k,v])=>[k,v]));
+  const target={closest:q=>q==='[data-task-id]'?target:null,getAttribute:key=>attrs[key]};
+  const old=Response.json(s.taskDetail({task_id:'repeat'})),delayed=Promise.withResolvers();
+  request.mock.mockImplementationOnce(()=>delayed.promise);
+  click({target});
+  s.cancelTask('repeat');
+  create('repeat');
+  click({target});
+  await settle();
+  assert.equal(JSON.parse(request.mock.calls.at(-1).arguments[1].body).revision,1);
+  assert.match($('detail-body').textContent,/修订已变化/);
+  assert.doesNotMatch($('detail-actions').innerHTML,/CANCEL/);
+  $('detail-retry').onclick();
+  await settle();
+  assert.match($('detail-title').textContent,/repeat · r2/);
+  assert.match($('detail-actions').innerHTML,/CANCEL/);
+  delayed.resolve(old);
+  await settle();
+  assert.match($('detail-title').textContent,/repeat · r2/);
+});
+
+test('home renders a second review batch, graph retains cancelled nodes and performance distinguishes missing values',async t=>{
+  const set=browserGlobals(t);
   let copied='';
   set('sessionStorage',{getItem:()=>null,setItem(){}});
   set('localStorage',{getItem:()=>null});
