@@ -83,6 +83,52 @@ test('untracked globs, concrete tracked outputs and directory aliases share the 
   assert.equal(s.store.getTask('I'),null);
 });
 
+test('a retargeted directory preserves both live and dispatch-time writer locks through restart',t=>{
+  let {s,root,send,reopen}=fixture(t);
+  const alias=path.join(root,'alias');
+  for (const name of ['original','new']) fs.mkdirSync(path.join(root,name));
+  const link=name=>fs.symlinkSync(path.join(root,name),alias,process.platform==='win32'?'junction':'dir');
+  link('original');
+  s.setWorkspace({project_id:'other',workspace_root:path.join(root,'original'),make_default:false});
+  s.createTask(job('A','worker-2',{allowed_paths:['alias/part-*.csv'],track_outputs:['alias/part-x.csv']}));
+  send('A','worker-2','ACK');
+  fs.unlinkSync(alias);
+  link('new');
+  s=reopen();
+  assert.equal(s.createTask(job('B','worker-3',{project_id:'other',allowed_paths:['part-y.csv']})).task.status,'QUEUED');
+  assert.equal(s.createTask(job('C','worker-4',{allowed_paths:['new/part-z.csv']})).task.status,'QUEUED');
+  s.cancelTask('A');
+  s=reopen();
+  s.dispatchPool();
+  assert.equal(s.getState().conflicts.length,2);
+  assert.deepEqual(['B','C'].map(id=>s.store.getTask(id).status),['QUEUED','QUEUED']);
+  s.confirmStopped({task_id:'A',revision:1,seat:'worker-2',from:'worker-2',stopped:true});
+  assert.deepEqual(['B','C'].map(id=>s.store.getTask(id).status),['ASSIGNED','ASSIGNED']);
+});
+
+test('two existing names for a hard-linked file conflict until the first writer retires',t=>{
+  const {s,root}=fixture(t);
+  fs.writeFileSync(path.join(root,'a.txt'),'initial');
+  fs.linkSync(path.join(root,'a.txt'),path.join(root,'b.txt'));
+  s.createTask(job('A','worker-2',{track_outputs:['a.txt']}));
+  const b=s.createTask(job('B','worker-3',{track_outputs:['b.txt']}));
+  assert.equal(b.task.status,'QUEUED');
+  assert.equal(b.conflicts.length,1);
+  s.cancelTask('A');
+  assert.equal(s.store.getTask('B').status,'ASSIGNED');
+});
+
+test('glob evidence and locks use the same path case rules as the host',t=>{
+  const {s,root,send}=fixture(t);
+  fs.mkdirSync(path.join(root,'out'));
+  const pattern=process.platform==='win32'?'OUT\\PART-??.TXT':'out/part-??.txt';
+  const output='out/part-01.txt';
+  s.createTask(job('A','worker-2',{allowed_paths:[pattern],track_outputs:[output]}));
+  assert.equal(s.createTask(job('B','worker-3',{allowed_paths:[output]})).task.status,'QUEUED');
+  fs.writeFileSync(path.join(root,output),'ready');
+  assert.equal(send('A','worker-2','RESULT').task.status,'PENDING_REVIEW');
+});
+
 test('a waiting online-only assignment survives a missing root but will not run in its replacement',t=>{
   const {s,root}=fixture(t);
   assert.equal(s.createTask(job('A','worker-2',{require_online:true})).task.status,'QUEUED');
@@ -344,6 +390,27 @@ test('review eligibility includes authors on earlier revisions and constrains au
   const next=s.createTask(job('repeat','auto'));
   assert.equal(next.task.status,'ASSIGNED');
   assert.notEqual(next.task.assignees[0],seats[5]);
+});
+
+test('a remote seat marked native does not strand independent reviews for an integration',t=>{
+  const {s,send}=fixture(t);
+  s.runtime.pulse({seat:seats[5],model:'native',remote:true});
+  const inputs=seats.slice(0,4).map((seat,i)=>job('i'+i,seat));
+  const tasks=[...inputs,job('build',seats[4],{integrates:inputs.map(x=>x.task_id)})];
+  const preview=s.previewBatch(tasks);
+  for (const plan of preview.tasks) {
+    assert.ok(plan.review_candidates.length);
+    assert.ok(!plan.review_candidates.includes(seats[5]));
+  }
+  s.createBatch(tasks);
+  tasks.forEach((task,i)=>send(task.task_id,seats[i],'RESULT',{evidence:'ready'}));
+  for (let i=0;i<tasks.length;i++) {
+    const head=s.store.listTasks().find(x=>s.store.isReviewHead(x));
+    assert.ok(head && !head.assignees.includes(head.reviewer_id));
+    assert.notEqual(head.reviewer_id,seats[5]);
+    s.submitReview(head.task_id,{from:head.reviewer_id,verdict:'PASS'});
+    s.submitReview(head.task_id,{verdict:'PASS'});
+  }
 });
 
 test('a dedicated runner cannot be treated as the only independent review candidate',t=>{

@@ -244,6 +244,7 @@ export function compactReceipt(result){
 
 export function runMcpStdio(config) {
   const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+  const pending = new Map();
 
   const send = (obj) => {
     process.stdout.write(`${JSON.stringify(obj)}\n`);
@@ -259,8 +260,13 @@ export function runMcpStdio(config) {
       return;
     }
 
+    if (!req || typeof req!=='object') return;
     const { id, method, params } = req;
-    if (id === undefined || id === null) return; // Notification
+    if (id === undefined || id === null) {
+      if (method==='notifications/cancelled') pending.get(params?.requestId)?.abort();
+      return;
+    }
+    let controller;
 
     try {
       if (method === 'initialize') {
@@ -281,10 +287,14 @@ export function runMcpStdio(config) {
         return send({ jsonrpc: '2.0', id, result: {} });
       }
       if (method === 'tools/call') {
+        if (pending.has(id)) return send({jsonrpc:'2.0',id,error:{code:-32600,message:'Request ID already in use'}});
+        controller=new AbortController();
+        pending.set(id,controller);
         const args={...params?.arguments};
         const receipt=receiptTools.has(params?.name) && args.compact===true;
         if(receiptTools.has(params?.name))delete args.compact;
-        const result = await callTool(config, params?.name, args);
+        const result = await callTool({...config,signal:controller.signal}, params?.name, args);
+        if (controller.signal.aborted) return;
         const content=receipt?compactReceipt(result):result;
         return send({
           jsonrpc: '2.0',
@@ -300,6 +310,7 @@ export function runMcpStdio(config) {
         error: { code: -32601, message: `Method not found: ${method}` },
       });
     } catch (err) {
+      if (controller?.signal.aborted) return;
       send({
         jsonrpc: '2.0',
         id,
@@ -308,13 +319,15 @@ export function runMcpStdio(config) {
           content: [{ type: 'text', text: err?.message || String(err) }],
         },
       });
+    } finally {
+      if (controller) pending.delete(id);
     }
   });
 }
 
 async function apiRequest(config, method, pathname, body) {
   const res = await fetch(`${config.baseUrl}${pathname}`, {
-    method,
+    method,signal:config.signal,redirect:'error',
     headers: {
       Authorization: `Bearer ${config.token}`,
       ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}),

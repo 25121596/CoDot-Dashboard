@@ -737,6 +737,12 @@ export class CodotService extends EventEmitter {
     if (envelope.type === 'BLOCKED' && envelope.payload.block_kind != null &&
         !['ERROR','AWAITING_EVIDENCE'].includes(envelope.payload.block_kind))
       throw new CodotError('INVALID_BLOCK_KIND','Expected ERROR or AWAITING_EVIDENCE.');
+    if (current && (['ACK','RESULT'].includes(envelope.type) ||
+        envelope.type==='PROGRESS' && envelope.payload.model!=null)) {
+      const model=this.ledger.assigned(current.task_id,current.revision)?.model;
+      if (model && model!=='native' && model!==envelope.payload.model)
+        throw new CodotError('MODEL_MISMATCH','Report the exact model specified by this assignment.',409);
+    }
     if (current && ['RESULT','BLOCKED'].includes(envelope.type) &&
         !['CANCELLED','DONE'].includes(current.status)) {
       if (!current.assignees.includes(envelope.from))

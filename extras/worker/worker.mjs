@@ -26,8 +26,8 @@ export function readProfile(file) {
   return {...p,remote};
 }
 
-export async function generate(p,job,signal) {
-  if(p.remote && !job.allow_remote)throw Error('Remote processing was not authorized');
+export async function generate(p,job,signal,beforeSend) {
+  if(p.remote && job.allow_remote!==true)throw Error('Remote processing was not authorized');
   if(job.effort && job.effort!==p.effort)throw Error('Incompatible reasoning setting');
   const r1=/^(?:[\w.-]+\/)?deepseek-r1(?:[-.:][\w.:-]+)?$/i.test(p.model);
   // This directory also ships on its own. A local Ollama daemon can proxy
@@ -62,6 +62,8 @@ export async function generate(p,job,signal) {
   }
   if(p.protocol==='ollama')body.options={num_predict:p.max_tokens};
   else { body.max_tokens=p.max_tokens; if(p.effort)body.reasoning_effort=p.effort; }
+  if(beforeSend)await beforeSend();
+  signal?.throwIfAborted();
   const res=await fetch(p.endpoint,{method:'POST',redirect:'error',headers,body:JSON.stringify(body),signal});
   if(!res.ok)throw Error('Model HTTP '+res.status);
   const r=await res.json();
@@ -111,10 +113,14 @@ export async function runWorker(api,flags) {
       const report=(type,payload)=>api('POST','/api/messages',{task_id:j.id,revision:j.revision,type,
         from:seat,to:['commander'],payload,source:'runner'});
       const ack=await report('ACK',{model:p.model});
-      if(ack.duplicate||ack.task?.status!=='RUNNING')continue;
+      if(ack.duplicate||ack.task?.status!=='RUNNING'){
+        if(flags.once)return;
+        continue;
+      }
       const controller=new AbortController();
-      let updating;
+      let updating,stop;
       const check=()=>updating??=pulse().then(a=>{
+        stop=a.pending_stops?.find(h=>h.seat===seat&&h.task_id===j.id&&h.revision===j.revision);
         if(!a.enabled||a.job?.id!==j.id||a.job?.revision!==j.revision||a.job.status!=='RUNNING')controller.abort();
       }).catch(()=>controller.abort()).finally(()=>{updating=null});
       const timer=setInterval(check,5000);
@@ -132,13 +138,20 @@ export async function runWorker(api,flags) {
             return x;
           });
         }
-        const payload=await generate(p,j,AbortSignal.any([controller.signal,AbortSignal.timeout(300000)]));
+        const payload=await generate(p,j,AbortSignal.any([controller.signal,AbortSignal.timeout(300000)]),check);
         await check();
         if(!controller.signal.aborted)await report('RESULT',payload);
       } catch(err) {
         await check();
         if(!controller.signal.aborted)await report('BLOCKED',{risks:String(err.message).slice(0,200),block_kind:'ERROR'});
-      } finally {clearInterval(timer)}
+      } finally {
+        clearInterval(timer);
+        if(updating)await updating;
+        // Only this invocation knows that its request has settled and that
+        // it can no longer publish a result. Never release another run.
+        if(stop)await api('POST','/api/confirm_stopped',{task_id:j.id,revision:j.revision,
+          project_id:stop.project_id,seat,from:seat,stopped:true});
+      }
       if(flags.once)return;
     }
   } finally {if(session)await pulse(true).catch(()=>{});}

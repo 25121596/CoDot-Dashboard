@@ -24,12 +24,13 @@ async function endpoint() {
   return url;
 }
 
-function rpc(url,name,args,timeout) {
+function rpc(url,name,args,timeout,cancel) {
   const id=randomUUID();
   const body=JSON.stringify({jsonrpc:'2.0',id,method:'tools/call',params:{name,arguments:args}});
   // Direct, bounded, one-shot HTTP. No proxy, redirects or delivery retries.
   return new Promise((resolve,reject)=>{
-    const req=http.request(url,{method:'POST',agent:false,signal:AbortSignal.timeout(timeout),
+    const deadline=AbortSignal.timeout(timeout);
+    const req=http.request(url,{method:'POST',agent:false,signal:cancel?AbortSignal.any([cancel,deadline]):deadline,
       headers:{'Content-Type':'application/json','Content-Length':Buffer.byteLength(body)}},async res=>{
       try {
         if(res.statusCode!==200) throw Error();
@@ -63,7 +64,7 @@ function completed(request_id,reply) {
 }
 
 const states=new Set(['running','paused','busy','timeout','conflict','failed','cancelled','not_delivered','unknown_task']);
-export async function harness(action,{request_id,text,timeout_seconds=25,allow_remote,model},config) {
+export async function harness(action,{request_id,text,timeout_seconds=25,allow_remote,model},config,checkEnabled) {
   const ask=action==='ask';
   if(model!==undefined) throw Error('DSH uses the linked session. Use provider r1 to pin a model.');
   if(ask||request_id!==undefined) {
@@ -81,7 +82,7 @@ export async function harness(action,{request_id,text,timeout_seconds=25,allow_r
   const task_id=request_id && 'codot.'+scope+'.'+request_id;
   const base={provider:'dsh',request_id};
   if(!ask) {
-    const response=await rpc(url,'dsh_status',task_id?{task_id}:{},5000);
+    const response=await rpc(url,'dsh_status',task_id?{task_id}:{},5000,config.signal);
     if(!response.ok) throw Error('DSH status unavailable');
     const linked=!!response.link?.sessionId;
     if(!task_id) return {provider:'dsh',linked,status:response.paused?'paused':
@@ -92,10 +93,11 @@ export async function harness(action,{request_id,text,timeout_seconds=25,allow_r
     return {...base,status:states.has(t.status)?t.status:'unknown'};
   }
   const wait=timeout_seconds!==0;
+  await checkEnabled();
   let result;
   try {
     result=await rpc(url,wait?'dsh_ask':'dsh_send_message',
-      {task_id,text,...(wait?{timeout_seconds}:{})},(wait?timeout_seconds:5)*1000+3000);
+      {task_id,text,...(wait?{timeout_seconds}:{})},(wait?timeout_seconds:5)*1000+3000,config.signal);
   } catch {
     // The network can fail after the bridge accepted the request.
     return {...base,status:'unknown',check_status:true};

@@ -244,7 +244,8 @@ export class Ledger {
       return {name,file,source,exists};
     });
     for(const {file,source,exists} of files)if(!exists)fs.copyFileSync(source,file,fs.constants.COPYFILE_EXCL);
-    return {artifacts:files.map(x=>x.name),evidence:'Reused verified output '+old.id+' r'+old.rev};
+    return {artifacts:files.map(x=>x.name),evidence:'Reused verified output '+old.id+' r'+old.rev,
+      executor:'cache',...(p.model ? {model:p.model} : {})};
   }
   audit(project,file) {
     const rows=this.list(project);

@@ -772,7 +772,7 @@ export class CodotStore {
     }
     if (['ACK','PROGRESS','RESULT','BLOCKED','REVIEW','CANCEL'].includes(envelope.type) &&
         !this.db.prepare('SELECT 1 FROM tasks WHERE task_id=?').get(envelope.task_id))
-      throw new CodotError('NOT_ASSIGNED','No assignment exists for this task.',409);
+      throw new CodotError('TASK_NOT_FOUND','No assignment exists for this task.',404);
     const byKey = this.db.prepare('SELECT * FROM messages WHERE dedup_key = ?').get(dedupKey);
     if (byKey) {
       return { duplicate: true, message: hydrateMessage(byKey), reason: 'DUPLICATE_EVENT_KEY' };

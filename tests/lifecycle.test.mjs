@@ -142,6 +142,36 @@ test('creation IDs roll back with failed batches and an exact batch retry dispat
   assert.equal(store.getLatestSeq(),cursor);
 });
 
+test('orphaned receipts cannot create work, consume seats or append a stray event',t=>{
+  const {service,store,create}=fixture(t);
+  for(const type of ['ACK','PROGRESS','RESULT','BLOCKED','REVIEW','CANCEL']) {
+    assert.throws(()=>service.sendMessage({task_id:'orphan',revision:1,type,
+      from:'worker-2',to:['commander'],payload:{}}),{code:'TASK_NOT_FOUND'});
+  }
+  assert.equal(store.getLatestSeq(),0);
+  assert.equal(store.getTask('orphan'),null);
+  assert.equal(create('fresh').task.status,'ASSIGNED');
+});
+
+test('raw assignment retries and result receipts cannot change the content of a message ID',t=>{
+  const {service,store}=fixture(t);
+  const assign={task_id:'raw',revision:1,message_id:'assign-raw',type:'ASSIGN',from:'commander',
+    to:['worker-2'],payload:{objective:'work',require_online:true}};
+  assert.equal(service.sendMessage(assign).task.status,'QUEUED');
+  const conflict={...assign,payload:{...assign.payload,objective:'other work'}};
+  assert.throws(()=>service.sendMessage(conflict),{code:'MESSAGE_ID_CONFLICT'});
+  assert.equal(service.sendMessage(assign).reason,'DUPLICATE_MESSAGE_ID');
+  service.runtime.pulse({seat:'worker-2'});
+  assert.equal(service.sendMessage(assign).reason,'DUPLICATE_MESSAGE_ID');
+  assert.throws(()=>service.sendMessage(conflict),{code:'MESSAGE_ID_CONFLICT'});
+  const result={task_id:'raw',revision:1,message_id:'result-raw',type:'RESULT',from:'worker-2',
+    to:['relay'],payload:{evidence:'first proof'}};
+  service.sendMessage(result);
+  assert.equal(service.sendMessage(result).duplicate,true);
+  assert.throws(()=>service.sendMessage({...result,payload:{evidence:'replacement'}}),{code:'MESSAGE_ID_CONFLICT'});
+  assert.equal(store.listMessages({type:'RESULT'}).length,1);
+});
+
 test('an upgraded legacy queue reserves message IDs before accepting new traffic',t=>{
   const {create,store,reopen}=fixture(t);
   create('waiting',{message_id:'reserved',require_online:true});
