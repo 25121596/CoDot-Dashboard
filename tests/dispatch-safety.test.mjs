@@ -125,6 +125,25 @@ test('a second project root junction keeps the inner declared name in previews a
   assert.equal(s.getState('beta').conflicts.length,1);
 });
 
+test('nested links retain the intermediate directory name when matching another writer',t=>{
+  const {s,root}=fixture(t);
+  const archive=path.join(root,'archive');
+  const target=path.join(archive,'year','month');
+  const kind=process.platform==='win32'?'junction':'dir';
+  fs.mkdirSync(target,{recursive:true});
+  fs.symlinkSync(target,path.join(archive,'current'),kind);
+  fs.symlinkSync(archive,path.join(root,'out'),kind);
+  const tasks=[job('A','worker-2',{allowed_paths:['archive/*/report.csv']}),
+    job('B','worker-3',{allowed_paths:['out/current/report.csv']})];
+  for (const batch of [tasks,[...tasks].reverse()]) {
+    const preview=s.previewBatch(batch);
+    assert.deepEqual(preview.tasks.map(t=>t.status).sort(),['ASSIGNED','QUEUED']);
+    assert.equal(preview.conflicts.length,1);
+  }
+  assert.deepEqual(s.createBatch(tasks).map(t=>t.status).sort(),['ASSIGNED','QUEUED']);
+  assert.equal(s.getState().conflicts.length,1);
+});
+
 test('a retargeted directory preserves both live and dispatch-time writer locks through restart',t=>{
   let {s,root,send,reopen}=fixture(t);
   const alias=path.join(root,'alias');

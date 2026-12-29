@@ -90,10 +90,6 @@ export function writeScope(task, cache = new Map()) {
   // A running process can keep the original directory open if its alias
   // changes. Hold both names until the writer has actually stopped.
   const roots = new Set([task.resolved_workspace_root,task.workspace_root].filter(Boolean));
-  // A preview or a queued candidate may not have a dispatch snapshot yet.
-  // Compare its declared names relative to the shared physical root too.
-  if (names.length && task.workspace_root && (!windows(task.workspace_root) || process.platform === 'win32'))
-    roots.add(physicalPrefix(task.workspace_root,cache));
   for (const root of roots) {
     const api = windows(root) ? path.win32 : path;
     for (const name of names) {
@@ -121,7 +117,17 @@ export function writeScope(task, cache = new Map()) {
       // A wildcard can match the junction name itself. Its target can have
       // a different depth, so comparing only real paths loses that match.
       const declared = withPattern(prefix);
-      if (declared !== normalized) remember({...entry,normalized:declared});
+      if (declared === normalized) continue;
+      remember({...entry,normalized:declared});
+      // Resolve one literal prefix at a time, without enumerating a workspace.
+      // For out -> archive and archive/current -> archive/year/month,
+      // out/current/x must also conflict with archive/*/x.
+      for (let dir=api.dirname(prefix); dir!==api.dirname(dir); dir=api.dirname(dir)) {
+        const parent=physicalPrefix(dir,cache);
+        if (parent===dir) break;
+        const intermediate=api.join(parent,api.relative(dir,prefix));
+        remember({...entry,normalized:withPattern(intermediate)});
+      }
     }
   }
   return [...unique.values()];
