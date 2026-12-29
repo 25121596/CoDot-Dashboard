@@ -83,6 +83,48 @@ test('untracked globs, concrete tracked outputs and directory aliases share the 
   assert.equal(s.store.getTask('I'),null);
 });
 
+for (const aliasFirst of [false,true]) test('a wildcard directory and its nested junction share one writer, alias first = '+aliasFirst,t=>{
+  let {s,root,send,reopen}=fixture(t);
+  const target=path.join(root,'out','2026','12');
+  fs.mkdirSync(target,{recursive:true});
+  fs.symlinkSync(target,path.join(root,'out','current'),process.platform==='win32'?'junction':'dir');
+  const file='out/current/report.csv';
+  const a=job('wildcard','worker-2',{allowed_paths:['out/*/report.csv']});
+  const b=job('alias','worker-3',{allowed_paths:[file],track_outputs:[file]});
+  const [owner,waiting]=aliasFirst?[b,a]:[a,b];
+  assert.equal(s.createTask(owner).task.status,'ASSIGNED');
+  send(owner.task_id,owner.assignees[0],'ACK');
+  const queued=s.createTask(waiting);
+  assert.equal(queued.task.status,'QUEUED');
+  assert.equal(queued.conflicts.length,1);
+  assert.deepEqual(s.getState().conflicts,queued.conflicts);
+  assert.equal(s.createTask(job('other','worker-4',{allowed_paths:['out/current/other.csv']})).task.status,'ASSIGNED');
+  s.cancelTask(owner.task_id);
+  s=reopen();
+  s.dispatchPool();
+  assert.equal(s.store.getTask(waiting.task_id).status,'QUEUED');
+  assert.equal(s.getState().conflicts.length,1);
+  s.confirmStopped({task_id:owner.task_id,revision:1,seat:owner.assignees[0],from:'commander',stopped:true});
+  assert.equal(s.store.getTask(waiting.task_id).status,'ASSIGNED');
+});
+
+test('a second project root junction keeps the inner declared name in previews and dispatch',t=>{
+  const {s,root,dir}=fixture(t);
+  const target=path.join(root,'out','year','month');
+  const linkedRoot=path.join(dir,'other');
+  fs.mkdirSync(target,{recursive:true});
+  const kind=process.platform==='win32'?'junction':'dir';
+  fs.symlinkSync(target,path.join(root,'out','current'),kind);
+  fs.symlinkSync(root,linkedRoot,kind);
+  s.setWorkspace({project_id:'beta',workspace_root:linkedRoot,make_default:false});
+  s.createTask(job('A','worker-2',{allowed_paths:['out/*/report.csv']}));
+  const b=job('B','worker-3',{project_id:'beta',allowed_paths:['out/current/report.csv']});
+  assert.equal(s.previewBatch([b]).tasks[0].status,'QUEUED');
+  assert.equal(s.store.getTask('B'),null);
+  assert.equal(s.createTask(b).task.status,'QUEUED');
+  assert.equal(s.getState('beta').conflicts.length,1);
+});
+
 test('a retargeted directory preserves both live and dispatch-time writer locks through restart',t=>{
   let {s,root,send,reopen}=fixture(t);
   const alias=path.join(root,'alias');

@@ -89,14 +89,21 @@ export function writeScope(task, cache = new Map()) {
   const names = [...(task.track_outputs || []), ...(task.allowed_paths || [])];
   // A running process can keep the original directory open if its alias
   // changes. Hold both names until the writer has actually stopped.
-  for (const root of new Set([task.resolved_workspace_root,task.workspace_root].filter(Boolean))) {
+  const roots = new Set([task.resolved_workspace_root,task.workspace_root].filter(Boolean));
+  // A preview or a queued candidate may not have a dispatch snapshot yet.
+  // Compare its declared names relative to the shared physical root too.
+  if (names.length && task.workspace_root && (!windows(task.workspace_root) || process.platform === 'win32'))
+    roots.add(physicalPrefix(task.workspace_root,cache));
+  for (const root of roots) {
     const api = windows(root) ? path.win32 : path;
     for (const name of names) {
       const parts = name.split(/[\\/]/);
       const pattern = glob.test(name) ? parts.findIndex(s => glob.test(s) || extended.test(s)) : -1;
       const prefix = api.resolve(root, parts.slice(0,pattern < 0 ? parts.length : pattern).join(api.sep));
       const real = api === path ? physicalPrefix(prefix,cache) : prefix;
-      const normalized = normalizeScopePath(pattern < 0 ? real : api.join(real,parts.slice(pattern).join(api.sep)));
+      const suffix = pattern < 0 ? '' : parts.slice(pattern).join(api.sep);
+      const withPattern = base => normalizeScopePath(suffix ? api.join(base,suffix) : base);
+      const normalized = withPattern(real);
       const entry = {path:name,normalized};
       if (pattern < 0 && api === path) {
         const key = 'file:'+real;
@@ -111,6 +118,10 @@ export function writeScope(task, cache = new Map()) {
         if (cache.get(key)) entry.file_id=cache.get(key);
       }
       remember(entry);
+      // A wildcard can match the junction name itself. Its target can have
+      // a different depth, so comparing only real paths loses that match.
+      const declared = withPattern(prefix);
+      if (declared !== normalized) remember({...entry,normalized:declared});
     }
   }
   return [...unique.values()];
