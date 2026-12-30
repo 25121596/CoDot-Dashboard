@@ -131,8 +131,10 @@ export class CodexUsageScanner {
       const pathDateMs = inferDateMsFromPath(fileInfo.path);
       const effectiveMtimeMs = Math.max(fileInfo.mtimeMs || 0, cached?.latestRateTs || 0, pathDateMs || 0);
 
-      // Re-scan if size grew/shrank OR offset lags behind size (guards against frozen Windows NTFS mtimeMs).
-      if (cached && cached.size === fileInfo.size && cached.offset === fileInfo.size && cached.mtimeMs === fileInfo.mtimeMs) {
+      // A verified incomplete tail needs another read only when the file changes.
+      // Check size independently because Windows can freeze mtime while appending.
+      if (cached && cached.size === fileInfo.size && cached.mtimeMs === fileInfo.mtimeMs &&
+          (cached.offset === fileInfo.size || cached.partialTail)) {
         continue;
       }
       if (effectiveMtimeMs < cutoffMs) {
@@ -141,8 +143,10 @@ export class CodexUsageScanner {
 
       const startOffset = cached && (fileInfo.size > cached.size ||
         fileInfo.size === cached.size && fileInfo.mtimeMs === cached.mtimeMs) ? cached.offset : 0;
+      // Stage nested counters as well as the offset. A failed read must not
+      // charge the same complete lines again when polling resumes.
       const entry = startOffset > 0
-        ? cached
+        ? structuredClone(cached)
         : {
             size: 0,
             mtimeMs: 0,
@@ -173,6 +177,7 @@ export class CodexUsageScanner {
       entry.size = fileInfo.size;
       entry.mtimeMs = fileInfo.mtimeMs;
       entry.offset = parsed.nextOffset;
+      entry.partialTail = entry.offset < entry.size;
       this.fileCache.set(fileInfo.path, entry);
       dirty = true;
     }
@@ -325,29 +330,37 @@ function scanFileIncremental(filePath, startOffset, fileSize, entry) {
   const fd = fs.openSync(filePath, 'r');
   const seenSet = new Set(entry.seenResponses || []);
   let offset = startOffset;
-  let leftover = Buffer.alloc(0);
+  let nextOffset = startOffset;
+  const fragments = [];
 
   try {
     const buf = Buffer.allocUnsafe(Math.min(CHUNK_SIZE, Math.max(fileSize - startOffset, 1)));
     while (offset < fileSize) {
       const toRead = Math.min(buf.length, fileSize - offset);
       const bytesRead = fs.readSync(fd, buf, 0, toRead, offset);
-      if (bytesRead <= 0) break;
+      if (bytesRead <= 0) throw new Error('Session log truncated while scanning');
 
       const slice = buf.subarray(0, bytesRead);
-      const combined = leftover.length > 0 ? Buffer.concat([leftover, slice]) : slice;
       let lineStart = 0;
-
-      for (let i = 0; i < combined.length; i++) {
-        if (combined[i] === 0x0a) {
-          const lineBuf = combined.subarray(lineStart, i);
-          lineStart = i + 1;
-          processLine(lineBuf, entry, seenSet);
+      let end;
+      while ((end = slice.indexOf(0x0a, lineStart)) !== -1) {
+        let line = slice.subarray(lineStart, end);
+        if (fragments.length) {
+          fragments.push(line);
+          line = Buffer.concat(fragments);
+          fragments.length = 0;
         }
+        processLine(line, entry, seenSet);
+        lineStart = end + 1;
+        nextOffset = offset + lineStart;
       }
 
-      leftover = Buffer.from(combined.subarray(lineStart));
       offset += bytesRead;
+      // The buffer is reused. Copy each fragment once and join only at the
+      // newline, avoiding repeated scans of large tool responses and images.
+      if (lineStart < bytesRead && offset < fileSize) {
+        fragments.push(Buffer.from(slice.subarray(lineStart)));
+      }
     }
   } finally {
     fs.closeSync(fd);
@@ -361,7 +374,7 @@ function scanFileIncremental(filePath, startOffset, fileSize, entry) {
   }
 
   // Only commit complete newline-terminated bytes so partial trailing writes re-read cleanly next tick.
-  return { nextOffset: offset - leftover.length };
+  return { nextOffset };
 }
 
 function tokenCounts(usage) {
@@ -383,14 +396,11 @@ function tokenCounts(usage) {
 
 function processLine(lineBuf, entry, seenSet) {
   if (lineBuf.length < 20) return;
-  const line = lineBuf.toString('utf8');
-  const isUsageRecord = line.includes('"token_usage_record"');
-  const isTokenCount = !isUsageRecord && line.includes('"token_count"');
-  if (!isUsageRecord && !isTokenCount) return;
+  if (!lineBuf.includes('"token_usage_record"') && !lineBuf.includes('"token_count"')) return;
 
   let obj;
   try {
-    obj = JSON.parse(line);
+    obj = JSON.parse(lineBuf.toString('utf8'));
   } catch {
     return;
   }
