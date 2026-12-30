@@ -219,6 +219,7 @@ export class Runtime {
       ORDER BY d.seq<=?,d.seq LIMIT 16`)
       .all(Number(this.store.isCodotEnabled()),this.retryAfter);
     const drop=this.db.prepare('DELETE FROM deliveries WHERE seq=?');
+    const remaining=this.db.prepare('SELECT 1 FROM deliveries WHERE seq=?');
     const receipts=this.db.prepare(`SELECT 1 FROM messages WHERE task_id=? AND revision=?
       AND sender=? AND type IN ('ACK','PROGRESS','RESULT','BLOCKED')`);
     for(const {seq,error} of batch){
@@ -250,5 +251,7 @@ export class Runtime {
       if(pending.length)this.service.deliverToSpool(m,pending);
       else drop.run(seq);
     }
+    // Notify once per batch, including paused cancellations and obsolete entries.
+    if(batch.some(({seq})=>!remaining.get(seq)))this.service.emit('event',{kind:'deliveries'});
   }
 }

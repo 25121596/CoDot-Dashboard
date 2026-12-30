@@ -1,4 +1,5 @@
 import { setupFlow, createRefreshQueue } from './flow.js';
+import { setupStudio } from './studio.js';
 import { quotaWindows, seatCounts, taskStage, verificationHTML, workLabels } from './readings.js';
 const STATUS_LABELS = {
   QUEUED: '排队中', IDLE: '空闲',
@@ -115,6 +116,7 @@ let activeRevision = null;
 let detailRequest = null;
 
 const $ = (id) => document.getElementById(id);
+setupStudio({$,api,esc,getState:()=>state});
 
 const updateFlow=setupFlow({$,api,esc,labels:STATUS_LABELS,selectProject,refresh:refreshQuietly,toast});
 function bootstrapToken() {
@@ -186,6 +188,7 @@ async function api(method, path, body, signal) {
 }
 
 function showAuthGate(errText = '') {
+  if ($('studio').open) $('studio').close();
   if (currentModal) closeModal(currentModal);
   $('app').inert = true;
   $('auth-gate').classList.remove('hidden');
@@ -233,7 +236,7 @@ function connectSse() {
     }
     updates.request();
   });
-  for (const name of ['agent','mode','reviewers','charter','workspace']) stream.addEventListener(name, updates.request);
+  for (const name of ['agent','mode','reviewers','charter','workspace','deliveries']) stream.addEventListener(name, updates.request);
   stream.addEventListener('usage', ev => {
     if (document.hidden || !state) return;
     const usage = JSON.parse(ev.data).codex_usage;

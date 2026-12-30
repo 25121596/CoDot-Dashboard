@@ -922,20 +922,50 @@ export class CodotService extends EventEmitter {
 
   // Run the same validation, dependency, lock and seat planner as a real
   // batch. Never cross the dispatchPool boundary that publishes events/files.
-  previewBatch(tasks,source='api') {
+  previewBatch(tasks,source='api',scenario) {
     const rollback = Symbol('preview');
     let preview;
     try {
       this.store.atomic(()=>{
         this.#queueBatch(tasks,source,true);
-        this.pool.dispatch();
-        preview=this.pool.preview(tasks.map(t=>t.task_id));
+        this.pool.dispatch(scenario);
+        preview=this.pool.preview(tasks.map(t=>t.task_id),scenario?.links);
         throw rollback;
       });
     } catch (error) {
       if (error!==rollback) throw error;
     }
     return preview;
+  }
+
+  // Both plans see the same connections and database state. The existing
+  // preview rolls each plan back to its own savepoint before the next run.
+  comparePlans({project_id,plans,simulation}){
+    if(!Array.isArray(plans)||plans.length!==2||!project_id||
+       plans.some(p=>!Array.isArray(p?.tasks)||p.tasks.some(t=>t?.project_id!==project_id)))
+      throw new CodotError('INVALID_PLANS','请提供同一项目的两份批次');
+    return this.store.atomic(()=>{
+      const links=this.runtime.links(),policy=this.store.speed();
+      if(simulation!=null){
+        const {online,max}=simulation;
+        if(!Array.isArray(online)||online.some(id=>!links.has(id))||!Number.isInteger(max)||max<1||max>6)
+          throw new CodotError('INVALID_SCENARIO','请核对席位及并发上限');
+        for(const link of links.values()){
+          link.connected=online.includes(link.id);
+          link.state=link.connected?'READY':'LOST';
+        }
+        const current=Object.hasOwn(policy.projects,project_id)?policy.projects[project_id]:{};
+        policy.projects={...policy.projects,[project_id]:{...current,priority:current.priority??0,
+          min:Math.min(max,current.min??0),max}};
+      }
+      return plans.map(({tasks})=>{
+        try{return {plan:this.previewBatch(tasks,'api',{links,policy})}}
+        catch(error){
+          if(!(error instanceof CodotError))throw error;
+          return {error:error.message};
+        }
+      });
+    });
   }
 
   #queueBatch(tasks,source,preview) {

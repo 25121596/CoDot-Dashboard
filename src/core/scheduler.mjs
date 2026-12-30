@@ -312,10 +312,9 @@ export class Pool {
     };
   }
 
-  preview(taskIds) {
+  preview(taskIds, links=this.store.links()) {
     const enabled = this.store.isCodotEnabled();
     const {seats,jobs} = this.snapshot();
-    const links = this.store.links();
     const groups = this.store.reviewGroups();
     const holds = this.store.pendingStops();
     const ids = new Set(taskIds);
@@ -358,7 +357,7 @@ export class Pool {
       seats:seats.map(({id,free})=>({id,free,connected:!!links.get(id)?.connected,model:links.get(id)?.model}))};
   }
 
-  dispatch() {
+  dispatch(scenario) {
     if (!this.store.isCodotEnabled()) return [];
     const rows = this.db.prepare(`SELECT p.* FROM pool_jobs p JOIN tasks t USING(task_id)
       WHERE t.status='QUEUED' AND p.revision=t.revision ORDER BY p.queued_at,p.rowid`).all();
@@ -396,9 +395,9 @@ export class Pool {
       }
     }
 
-    const policy = this.store.speed();
+    const policy = scenario?.policy ?? this.store.speed();
     const primary = this.store.getWorkspace().project_id;
-    const links=this.store.links?.()||new Map();
+    const links=scenario?.links??this.store.links?.()??new Map();
     const nativeReviewers=seats.filter(a=>(links.get(a.id)?.model||'native')==='native' && !links.get(a.id)?.remote);
     const graph=plan(this.store,tasks);
     const limits = id => Object.hasOwn(policy.projects,id) ? policy.projects[id] : {min:0,max:6,priority:0};
