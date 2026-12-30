@@ -2,6 +2,8 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
+import { pipeline } from 'node:stream/promises';
+import { setImmediate as yieldTurn } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { CodotError } from '../core/service.mjs';
 import { applyUpdate, checkForUpdates, setUpdateRepo } from '../core/updater.mjs';
@@ -364,12 +366,26 @@ async function handleApi(req, res, url, pathname, config, service, sseClients) {
   }
 
   if (pathname === '/api/export' && req.method === 'GET') {
-    const jsonl = service.store.exportJsonl(url.searchParams.get('project_id'));
+    const pages = service.store.exportJsonlChunks(url.searchParams.get('project_id'));
+    let page = pages.next(); // Report initial query errors before committing headers.
     res.writeHead(200, {
       'Content-Type': 'application/x-ndjson; charset=utf-8',
       'Content-Disposition': 'attachment; filename="codot-events.jsonl"',
     });
-    res.end(jsonl);
+    if (page.done) return res.end();
+    try {
+      await pipeline(async function* ({ signal }) {
+        while (!page.done) {
+          yield page.value;
+          await yieldTurn(); // Let the relay process other requests even on fast connections.
+          if (signal.aborted || res.destroyed) return;
+          page = pages.next();
+        }
+      }, res);
+    } catch {
+      // A JSON error appended to a partial export would look like another event.
+      res.destroy();
+    }
     return;
   }
 

@@ -14,8 +14,6 @@ export class Runtime {
     this.ledger=new Ledger(this.store,service.config.dataDir);
     this.db.exec(`CREATE TABLE IF NOT EXISTS checkpoints(
       project TEXT PRIMARY KEY, seq INTEGER, updated TEXT, data TEXT
-    ); CREATE TABLE IF NOT EXISTS deliveries(
-      seq INTEGER PRIMARY KEY, error TEXT
     );`);
     // Persist only a session fingerprint. A restored heartbeat proves ownership
     // for renewal, but never advertises a live worker after restarting.
@@ -230,7 +228,8 @@ export class Runtime {
       const task=this.store.getTask(m.task_id);
       const obsolete=task?.revision!==m.revision;
       const acked=seat=>receipts.get(m.task_id,m.revision,seat);
-      // Older versions stored only an error code and retried all recipients.
+      // A null error is an interrupted initial delivery. Older versions stored
+      // only an error code. Both need the original recipient list.
       let pending=m.to;
       if(error?.startsWith('{'))pending=JSON.parse(error).pending||m.to;
       if(['ASSIGN','WAKE','ACK_TIMEOUT'].includes(m.type)){

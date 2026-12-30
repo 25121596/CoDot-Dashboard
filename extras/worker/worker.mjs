@@ -43,7 +43,10 @@ async function readBoundedJson(res) {
     }
     chunks.push(chunk);
   }
-  const parsed = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+  // SyntaxError messages can quote the model response in a BLOCKED report.
+  let parsed;
+  try { parsed=JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(Buffer.concat(chunks))); }
+  catch { throw Error('Invalid model response'); }
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw Error('Invalid model response');
   return parsed;
 }
@@ -92,9 +95,13 @@ export async function generate(p,job,signal,beforeSend) {
   if((r1||r.model) && r.model!==p.model)throw Error('Unexpected response model');
   const choice=r.choices?.[0];
   if(r.done_reason==='length'||choice?.finish_reason==='length')throw Error('Generation reached token limit');
-  if(r.error||r.done===false||(r.done_reason&&r.done_reason!=='stop')||(choice?.finish_reason&&choice.finish_reason!=='stop'))
+  const message=p.protocol==='ollama'?r.message:choice?.message;
+  // Match the direct client without importing it in standalone distributions.
+  if(r.error || (r.done!==undefined && r.done!==true) || (r.done_reason!==undefined && r.done_reason!=='stop') ||
+    (choice?.finish_reason!==undefined && choice.finish_reason!=='stop') || message?.function_call!=null ||
+    (message?.tool_calls!=null && (!Array.isArray(message.tool_calls)||message.tool_calls.length)))
     throw Error('Model generation failed');
-  let text=p.protocol==='ollama'?r.message?.content:choice?.message?.content;
+  let text=message?.content;
   if(r1 && typeof text==='string')text=text.replace(/^\s*<think>[\s\S]*?<\/think>\s*/i,'');
   if(typeof text!=='string'||!text.trim()||Buffer.byteLength(text)>96000||(r1&&/<\/?think>/i.test(text)))
     throw Error('Invalid or oversized model output');

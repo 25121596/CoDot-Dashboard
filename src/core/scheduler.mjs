@@ -84,18 +84,6 @@ export class Pool {
       WHERE t.status='QUEUED' AND json_extract(p.request,'$.message_id') IS NOT NULL;`);
   }
 
-  atomic(fn) {
-    this.db.exec('BEGIN IMMEDIATE');
-    try {
-      const ret = fn();
-      this.db.exec('COMMIT');
-      return ret;
-    } catch (e) {
-      this.db.exec('ROLLBACK');
-      throw e;
-    }
-  }
-
   seats(tasks) {
     const busy = new Set(tasks.filter((t) => active.has(t.status)).flatMap((t) => t.assignees));
     for (const id of this.store.stops.seats()) busy.add(id);

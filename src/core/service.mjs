@@ -1141,7 +1141,7 @@ export class CodotService extends EventEmitter {
       this.pool.queue(envelope,false,creationFingerprint);
       return this.store.getTask(envelope.task_id);
     }
-    const assigned=this.pool.atomic(()=>{
+    const assigned=this.store.atomic(()=>{
       if(envelope) this.pool.queue(envelope,false,creationFingerprint);
       const results=this.pool.dispatch();
       // A loopback test has no worker to pick it up after this call returns.
