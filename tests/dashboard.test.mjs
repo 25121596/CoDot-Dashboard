@@ -422,7 +422,7 @@ function browserGlobals(t){
 }
 
 // Boot the real UI with in-process service responses. Each test gets fresh module state.
-async function dashboard(t,s,view){
+async function dashboard(t,s,view,project='sample'){
   const set=browserGlobals(t),elements=new Map(),listeners={};
   const $=id=>{
     if(!elements.has(id))elements.set(id,{
@@ -432,9 +432,9 @@ async function dashboard(t,s,view){
     });
     return elements.get(id);
   };
-  const session={flowTab:view,codot_token:'fixture',codot_project:'sample'};
+  const session={flowTab:view,codot_token:'fixture',codot_project:project};
   set('window',{location:{}});
-  set('sessionStorage',{getItem:key=>session[key]});
+  set('sessionStorage',{getItem:key=>session[key],setItem:(key,value)=>{session[key]=value}});
   set('localStorage',{getItem:()=>null});
   set('document',{getElementById:$,querySelector:$,querySelectorAll:()=>[],
     addEventListener(type,fn){listeners[type]=fn}});
@@ -454,8 +454,50 @@ async function dashboard(t,s,view){
   });
   await import('../ui/app.js?'+encodeURIComponent(t.name));
   await settle();
-  return {$,request,click:listeners.click};
+  return {$,request,click:listeners.click,keydown:listeners.keydown};
 }
+
+test('overview lists each task once and keeps revisions and projects selectable',async t=>{
+  const {s,pending,create}=env(t);
+  pending('ready',{title:'Review <release>'});
+  create('publish',{title:'Publish the client',depends_on:['ready']});
+  const {$}=await dashboard(t,s,'home');
+  const html=$('flow-content').innerHTML;
+  // Leaving home cancels the scheduled refresh for the next review priority.
+  $('flow-nav').onclick({target:{dataset:{view:'classic'}}});
+  await settle();
+  assert.equal(html.match(/Review &lt;release&gt;/g).length,1);
+  assert.match(html,/data-task-id="ready" data-revision="1"/);
+  assert.match(html,/data-task-id="publish" data-revision="1"/);
+  assert.match(html,/data-project="sample"/);
+  assert.match(html,/0 \/ 2 完成/);
+  assert.match(html,/id="review-copy"/);
+});
+
+test('navigation icons switch views and keyboard task details release focus on Escape',async t=>{
+  const {s,create}=env(t);
+  create('keyboard');
+  const {$,click,keydown}=await dashboard(t,s,'graph');
+  const nav=$('flow-nav');
+  assert.equal(nav.innerHTML.match(/data-view=/g).length,6);
+  nav.onclick({target:{closest:()=>({dataset:{view:'classic'}})}});
+  await settle();
+  assert.match(nav.innerHTML,/data-view="classic"[^>]+aria-pressed="true"/);
+  assert.match($('kanban-board').innerHTML,/role="button" tabindex="0"[^>]+data-task-id="keyboard"/);
+  const card={
+    matches:()=>true, closest:q=>q==='[data-task-id]'?card:null,
+    getAttribute:key=>key==='data-task-id'?'keyboard':'1',
+    click:()=>click({target:card}),
+  };
+  for(const key of ['Enter',' ']){
+    keydown({key,target:card,preventDefault(){}});
+    await settle();
+    assert.equal($('app').inert,true);
+    assert.match($('detail-title').textContent,/keyboard · r1/);
+    keydown({key:'Escape'});
+    assert.equal($('app').inert,false);
+  }
+});
 
 test('a 503 on next or previous leaves history on the displayed page until a successful retry',async t=>{
   const {s,create}=env(t);
@@ -475,6 +517,63 @@ test('a 503 on next or previous leaves history on the displayed page until a suc
   await turn('next',2);
   await turn('prev',2,true);
   await turn('prev',1);
+});
+
+test('truncated, incomplete or misrouted snapshots cannot advance the history cursor',async t=>{
+  const {s,create}=env(t);
+  for(const id of ['older','recent']){create(id);s.cancelTask(id)}
+  const {$,request}=await dashboard(t,s,'classic','');
+  const valid=s.getState(null,'classic',{limit:1});
+  for(const bad of [
+    new Response('{"tasks":['),
+    Response.json({...valid,tasks:null}),
+    Response.json({...valid,selected_project:'sample'}),
+    Response.json(s.getState(null,'graph')),
+  ]){
+    request.mock.mockImplementationOnce(async()=>bad);
+    await $('history-next').onclick();
+    assert.equal($('sync-notice').hidden,false);
+    $('history-toggle').onclick(); // A local redraw must still have the previous snapshot.
+    assert.equal($('history-page').textContent,'历史第 1 页');
+    assert.match($('kanban-board').innerHTML,/recent/);
+  }
+  await $('history-next').onclick();
+  assert.equal($('history-page').textContent,'历史第 2 页');
+  assert.match($('kanban-board').innerHTML,/older/);
+});
+
+test('an incomplete task response offers a retry and a late same-revision read cannot restore cancellation',async t=>{
+  const {s,create}=env(t);
+  create('repeat');
+  const {$,request,click}=await dashboard(t,s,'graph');
+  const target={closest:q=>q==='[data-task-id]'?target:null,getAttribute:key=>key==='data-task-id'?'repeat':'1'};
+  const detail=s.taskDetail({task_id:'repeat'});
+  for (const bad of [
+    new Response('{"task":'),
+    Response.json({}),
+    Response.json({task:{...detail.task,project_id:'other'}}),
+    Response.json({task:{...detail.task,revision:2}}),
+    Response.json({...detail,recent:[{task_id:'repeat'}]}),
+  ]) {
+    request.mock.mockImplementationOnce(async()=>bad);
+    click({target});
+    await settle();
+    assert.match($('detail-actions').innerHTML,/重新加载/);
+    assert.doesNotMatch($('detail-actions').innerHTML,/CANCEL/);
+  }
+  const delayed=Promise.withResolvers(),old=Response.json(detail);
+  request.mock.mockImplementationOnce(()=>delayed.promise);
+  $('detail-retry').onclick();
+  const signal=request.mock.calls.at(-1).arguments[1].signal;
+  s.cancelTask('repeat');
+  click({target});
+  await settle();
+  assert.ok(signal.aborted);
+  assert.match($('detail-body').innerHTML,/已终止/);
+  delayed.resolve(old);
+  await settle();
+  assert.match($('detail-body').innerHTML,/已终止/);
+  assert.doesNotMatch($('detail-actions').innerHTML,/CANCEL/);
 });
 
 test('an old graph card cannot offer cancellation of the next revision until explicitly reopened',async t=>{

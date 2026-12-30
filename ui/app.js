@@ -38,6 +38,25 @@ const updates = createRefreshQueue(() => {
   if (!document.hidden && token) refreshQuietly();
 });
 const projectQuery = () => projectFilter ? '?project_id=' + encodeURIComponent(projectFilter) : '';
+// Check the collections each renderer reads before replacing the last good
+// snapshot or advancing its history cursor. Optional metadata may be absent.
+const viewLists = {
+  classic:['tasks','agents','messages','conflicts'],
+  home:['items','seats','ready','checkpoints'],
+  graph:['graph','critical'],
+  time:['timeline','seats'],
+  performance:['profiles','models'],
+  proof:['evidence'],
+};
+function validSnapshot(next, view) {
+  if (!Array.isArray(next?.projects) || (next.selected_project ?? '') !== projectFilter ||
+      (next.view != null && next.view !== view)) return false;
+  if (view === 'classic' && next.flow) return false;
+  if (view === 'performance' && !next.flow?.metrics) return false;
+  const data = view === 'classic' ? next : next.flow;
+  return viewLists[view].every(key => Array.isArray(data?.[key]));
+}
+
 async function fetchDashboard(cursors = historyCursors) {
   // A user action can supersede a pending view immediately. SSE updates wait for
   // the active request to finish and merge into one trailing snapshot.
@@ -52,9 +71,12 @@ async function fetchDashboard(cursors = historyCursors) {
     const signal = AbortSignal.any([request.signal, AbortSignal.timeout(15000)]);
     const next = await api('GET', '/api/state' + (query.size ? '?' + query : ''), undefined, signal);
     if (loading !== request) return false;
+    if (!validSnapshot(next, view)) throw new Error('看板数据与当前视图不符');
     if (projectFilter && !next.projects.some(p => p.project_id === projectFilter)) {
       projectFilter = '';
       historyCursors = [null];
+      expandedDone = false;
+      closeModal('modal-task-detail');
       sessionStorage.removeItem('codot_project');
       return fetchDashboard();
     }
@@ -83,14 +105,14 @@ async function selectProject(id) {
   document.querySelector('.main-grid').inert = true;
   sessionStorage.setItem('codot_project', id);
   expandedDone = false;
-  activeTaskId = null;
-  $('modal-task-detail').classList.add('hidden');
+  closeModal('modal-task-detail');
   await refreshQuietly();
 }
 
 let eventSource = null;
 let activeTaskId = null;
 let activeRevision = null;
+let detailRequest = null;
 
 const $ = (id) => document.getElementById(id);
 
@@ -143,21 +165,29 @@ async function api(method, path, body, signal) {
     },
     ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
   });
+  signal?.throwIfAborted();
   if (res.status === 401) {
     eventSource?.close();
     clearTimeout(reconnectTimer);
     $('sse-dot').classList.remove('live');
+    $('connection-label').textContent = '请重新连接';
     showAuthGate('连接凭据已失效。通过托盘或桌面快捷方式重新打开即可。');
     throw new Error('UNAUTHORIZED');
   }
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok) {
-    throw Object.assign(new Error(data.message || `HTTP ${res.status}`),{code:data.error,status:res.status});
+  if (res.ok) {
+    try { return await res.json(); }
+    catch (err) {
+      if (err instanceof SyntaxError) throw new Error('响应数据不完整，请刷新核对。');
+      throw err;
+    }
   }
-  return data;
+  const data = await res.json().catch(() => null);
+  throw Object.assign(new Error(data?.message || `HTTP ${res.status}`),{code:data?.error,status:res.status});
 }
 
 function showAuthGate(errText = '') {
+  if (currentModal) closeModal(currentModal);
+  $('app').inert = true;
   $('auth-gate').classList.remove('hidden');
   if (errText) {
     $('auth-error').textContent = errText;
@@ -190,6 +220,7 @@ function connectSse() {
   stream.addEventListener('ready', ev => {
     if (stream !== eventSource) return;
     $('sse-dot').classList.add('live');
+    $('connection-label').textContent = '实时连接';
     // Mode, project and heartbeat changes need not advance the message sequence.
     if (resuming || JSON.parse(ev.data).latest_seq !== state?.latest_seq) updates.request();
     else showSyncWarning('');
@@ -216,7 +247,8 @@ function connectSse() {
     if (stream !== eventSource) return;
     resuming = true;
     $('sse-dot').classList.remove('live');
-    showSyncWarning('已断开实时连接。正在重新连接，当前显示上次同步的数据。');
+    $('connection-label').textContent = '正在重连';
+    showSyncWarning('正在重连，暂时显示上次同步的内容。');
     if (stream.readyState === EventSource.CLOSED) retryConnection();
   };
 }
@@ -226,6 +258,7 @@ async function refreshQuietly(cursors) {
     const last = state;
     if (!await fetchDashboard(Array.isArray(cursors) ? cursors : undefined)) return;
     $('auth-gate').classList.add('hidden');
+    $('app').inert = !!currentModal;
     render();
     if (activeTaskId && state.latest_seq !== last?.latest_seq) renderTaskDetail(activeTaskId);
     if (!eventSource || eventSource.readyState === EventSource.CLOSED) connectSse();
@@ -303,7 +336,6 @@ function render() {
   const toggle = $('codot-toggle');
   toggle.classList.toggle('on', enabled);
   toggle.setAttribute('aria-checked', String(enabled));
-  $('codot-toggle-text').textContent = enabled ? 'ON' : 'OFF';
   $('paused-banner').classList.toggle('hidden', enabled);
 
   const projects = state.projects || [];
@@ -316,15 +348,17 @@ function render() {
   if(select.options.length!==options.length || options.some(([label,id],i)=>select.options[i].textContent!==label || select.options[i].value!==id))
     select.replaceChildren(...options.map(([label,id])=>new Option(label,id)));
   if(select.value!==(state.selected_project||''))select.value=state.selected_project||'';
-  $('project-progress').textContent = `进行中 ${sum('active')} · 排队 ${sum('queued')} · 阻塞 ${sum('blocked')} · 完成 ${sum('done')}`;
-  $('project-path').textContent = selected?.workspace_root || '全部项目共享六席';
+  $('project-progress').textContent = `未完成 ${sum('active')}　已完成 ${sum('done')}${sum('queued')?'　排队 '+sum('queued'):''}${sum('blocked')?'　受阻 '+sum('blocked'):''}`;
+  $('project-path').textContent = selected?.workspace_root || '';
   $('project-path').title = $('project-path').textContent;
+  $('project-context').hidden = !selected;
   $('project-default').hidden = !selected || selected.project_id === state.project_id;
   $('speed').value=state.speed?.mode||'turbo';
   $('limits-open').hidden=!selected;
   $('project-stop').hidden = !selected;
   $('project-stop').disabled = !selected?.active;
-  $('workspace-pill').textContent = `默认 · ${state.project_id} · ${state.workspace_root}`;
+  $('workspace-pill').textContent = `默认项目 · ${state.project_id}`;
+  $('workspace-pill').title = `修改默认项目目录 · ${state.workspace_root}`;
   renderSettings();
   const stops = state.pending_stops || state.flow?.pending_stops || [];
   const pending = $('stop-banner');
@@ -361,7 +395,7 @@ function render() {
   if (!enabled) {
     overallText = '已暂停 (OFF)';
     overallClass = 'is-warn';
-    overallSub = '新派工已拦停，仅允许监测与终止';
+    overallSub = '仍可查看状态、终止任务和确认停写';
   } else if (state.conflicts.length > 0 || blockedAgents.length > 0 || errorBlockedCount > 0) {
     overallText = '存在阻塞 / 冲突';
     overallClass = 'is-danger';
@@ -385,9 +419,9 @@ function render() {
       <span class="kpi-sub">等待接单 ${totals.waiting} · 已接单 ${totals.accepted} · 首验已认领 ${totals.claimed}</span>
     </div>
     <div class="kpi-card ${onOther.length ? 'is-warn' : ''}">
-      <span class="kpi-label">做其他工作中的子代理</span>
+      <span class="kpi-label">忙于其他工作的席位</span>
       <span class="kpi-value">${onOther.length}</span>
-      <span class="kpi-sub">${onOther.length ? esc(onOther.map((a) => a.label).join('、')) : '无子代理占用其他任务'}</span>
+      <span class="kpi-sub">${onOther.length ? esc(onOther.map((a) => a.label).join('、')) : '暂无'}</span>
     </div>
     <div class="kpi-card ${state.conflicts.length || blockedAgents.length ? 'is-danger' : ''}">
       <span class="kpi-label">活跃任务 / 冲突</span>
@@ -448,9 +482,9 @@ function render() {
       if (presence?.work_state === 'REVIEW_PENDING') activityText='等待认领首验，请检查收件箱';
       if (activityText && a.activity_project) activityText = a.activity_project + ' · ' + activityText;
       if (!activityText) {
-        if (a.role === 'relay') activityText = '纯透传总线（不制作、不决策）';
+        if (a.role === 'relay') activityText = '只转发消息，不执行任务或做决定';
         else if (isOther) activityText = '正在处理其他非 CoDot 工作（未填写说明）';
-        else if (a.role === 'commander') activityText = enabled ? '等待或审阅协同回报' : 'CoDot 已关闭';
+        else if (a.role === 'commander') activityText = enabled ? '等待或审核任务结果' : 'CoDot 已关闭';
         else activityText = '空闲待命';
       } else if (isOther && !activityText.startsWith('其他')) {
         activityText = `其他工作：${activityText}`;
@@ -511,7 +545,7 @@ function render() {
               const statusBadgeLabel = isAwaitingEv ? '待证据' : t.status==='RUNNING'
                 ? taskStage(t.task_id,seats) : (STATUS_LABELS[t.status] || t.status);
               return `
-                <article class="task-card ${hasConflict ? 'conflict' : ''}" data-task-id="${esc(t.task_id)}" data-revision="${esc(t.revision)}">
+                <article role="button" tabindex="0" class="task-card ${hasConflict ? 'conflict' : ''}" data-task-id="${esc(t.task_id)}" data-revision="${esc(t.revision)}">
                   <div class="task-meta">
                     <span class="task-id">${esc(t.project_id)} · ${esc(t.task_id)} · r${t.revision}</span>
                     <span class="badge badge-${esc(statusBadgeClass)}">${esc(statusBadgeLabel)}</span>
@@ -548,7 +582,7 @@ function render() {
           const summary = m.summary || p.title || p.evidence || p.notes || p.reason || p.risks || p.objective || '';
           const timeStr = fmtLocalTime(m.timestamp);
           return `
-            <div class="feed-item" data-task-id="${esc(m.task_id)}" data-revision="${esc(m.revision)}">
+            <div role="button" tabindex="0" class="feed-item" data-task-id="${esc(m.task_id)}" data-revision="${esc(m.revision)}">
               <div class="feed-head">
                 <div>
                   <span class="badge badge-${esc(m.type)}">${esc(m.type)}</span>
@@ -688,7 +722,7 @@ function renderCodexUsageBar() {
 
   $('btn-open-usage').onclick = () => {
     renderUsageModal();
-    $('modal-usage').classList.remove('hidden');
+    openModal('modal-usage');
   };
   $('btn-refresh-usage').onclick = () => refreshCodexUsage();
 }
@@ -702,7 +736,7 @@ function renderUsageModal() {
   }
   const maxDay = Math.max(1, ...(u.by_day || []).map((d) => d.total_tokens || 0));
   body.innerHTML = `
-    <div class="sub-block">本机 Codex 会话日志包含其他项目与会话。开启期间的增量仅供全局参考，无法据此推算本单消耗、节省量或 Dot 余额。
+    <div class="sub-block">统计包含本机其他项目和会话。无法据此判断单项任务的用量、节省量或 Dot 余额。
       ${u.codot_on_since ? `<div class="muted small">本次开启于 ${esc(fmtLocalDateTime(u.codot_on_since))}</div>` : ''}
     </div>
     <div class="sub-block">
@@ -757,6 +791,30 @@ async function refreshCodexUsage() {
 
 $('btn-refresh-usage-modal').onclick = () => refreshCodexUsage();
 
+let currentModal = null, returnFocus = null;
+function openModal(id) {
+  if (currentModal === id) return;
+  returnFocus = document.activeElement;
+  currentModal = id;
+  $('app').inert = true;
+  $(id).classList.remove('hidden');
+  $(id).querySelector('.icon-btn')?.focus();
+}
+
+function closeModal(id) {
+  if (currentModal !== id) return;
+  if (id === 'modal-task-detail') {
+    detailRequest?.abort();
+    activeTaskId = null;
+  }
+  currentModal = null;
+  $(id).classList.add('hidden');
+  $('app').inert = false;
+  if (returnFocus?.isConnected && returnFocus.offsetWidth) returnFocus.focus({preventScroll:true});
+  else if (toolsToggle.offsetWidth) toolsToggle.focus();
+  returnFocus = null;
+}
+
 function openTaskDetail(taskId,revision=null) {
   activeTaskId = taskId;
   activeRevision = revision;
@@ -764,18 +822,31 @@ function openTaskDetail(taskId,revision=null) {
   $('detail-body').textContent = '正在加载…';
   $('detail-actions').replaceChildren();
   renderTaskDetail(taskId);
-  $('modal-task-detail').classList.remove('hidden');
+  openModal('modal-task-detail');
 }
 
 async function renderTaskDetail(taskId) {
+  // Reopening the same revision can race an older read, even before SSE
+  // announces the change. Only the latest request owns the action buttons.
+  detailRequest?.abort();
+  const request = detailRequest = new AbortController();
   const project=state?.selected_project;
   const seq=state?.latest_seq;
   const revision=activeRevision;
-  const current=()=>activeTaskId===taskId && activeRevision===revision &&
+  const current=()=>!request.signal.aborted && activeTaskId===taskId && activeRevision===revision &&
     project===state?.selected_project && seq===state?.latest_seq;
-  let detail;
   try {
-    detail=await api('POST','/api/detail',{task_id:taskId,revision:revision ?? undefined,...(project ? {project_id:project} : {})});
+    const signal = AbortSignal.any([request.signal, AbortSignal.timeout(15000)]);
+    const detail=await api('POST','/api/detail',{task_id:taskId,revision:revision ?? undefined,...(project ? {project_id:project} : {})},signal);
+    if(!current())return;
+    const task=detail?.task;
+    if (!task || task.task_id!==taskId || (project && task.project_id!==project) ||
+        !Number.isSafeInteger(task.revision) || task.revision<1 || (revision!=null && task.revision!==revision) ||
+        !task.status || !Array.isArray(task.assignees) || !Array.isArray(task.allowed_paths)) {
+      throw new Error('任务详情不完整或与请求不符');
+    }
+    paintTaskDetail(detail);
+    activeRevision=task.revision;
   } catch(err) {
     if(current()){
       const stale=err.code==='STALE_REVISION' || (revision && err.status===409);
@@ -783,12 +854,12 @@ async function renderTaskDetail(taskId) {
       $('detail-actions').innerHTML='<button id="detail-retry" class="btn">'+(stale?'查看最新修订':'重新加载')+'</button>';
       $('detail-retry').onclick=()=>openTaskDetail(taskId,stale ? null : revision);
     }
-    return;
   }
-  if(!current())return;
-  const t = detail?.task;
-  if (!t) return;
-  activeRevision=t.revision;
+}
+
+function paintTaskDetail(detail) {
+  const t = detail.task;
+  const taskId = t.task_id;
   $('detail-title').textContent = `${t.task_id} · r${t.revision} — ${t.title}`;
 
   const taskMsgs = (detail?.recent||state?.messages || []).filter((m) => m.task_id === taskId);
@@ -800,11 +871,11 @@ async function renderTaskDetail(taskId) {
       ${t.author_id ? `<span class="badge">提交者: ${esc(t.author_id)}</span>` : ''}
     </div>
     <div class="sub-block">
-      <h4>目标（Objective）</h4>
+      <h4>任务目标</h4>
       <div>${esc(t.objective || '—')}</div>
     </div>
     <div class="sub-block">
-      <h4>允许修改路径（allowed_paths）</h4>
+      <h4>允许修改的路径</h4>
       <div>${t.allowed_paths.length ? t.allowed_paths.map((p) => `<code>${esc(p)}</code>`).join(' ') : '<span class="muted">未限定</span>'}</div>
     </div>
     ${verificationHTML(detail,esc,fmtLocalDateTime)}
@@ -840,6 +911,26 @@ async function renderTaskDetail(taskId) {
 }
 
 // Event bindings
+const toolsToggle = $('tools-toggle');
+function showTools(open) {
+  toolsToggle.setAttribute('aria-expanded',String(open));
+  $('tools').classList.toggle('expanded',open);
+}
+toolsToggle.onclick = () => showTools(toolsToggle.getAttribute('aria-expanded') !== 'true');
+$('tools').onclick = event => {
+  if (event.target.closest('button:not(#codot-toggle)')) showTools(false);
+};
+document.addEventListener('keydown',event => {
+  if (['Enter',' '].includes(event.key) && event.target.matches('[role="button"][data-task-id]')) {
+    event.preventDefault();
+    event.target.click();
+  }
+  if (event.key === 'Escape') {
+    if (currentModal) closeModal(currentModal);
+    else showTools(false);
+  }
+});
+
 $('auth-submit-btn').onclick = async () => {
   token = $('auth-token-input').value.trim();
   sessionStorage.setItem('codot_token', token);
@@ -858,11 +949,11 @@ $('codot-toggle').onclick = async () => {
   }
 };
 
-$('btn-update').onclick = () => $('modal-update').classList.remove('hidden');
+$('btn-update').onclick = () => openModal('modal-update');
 function editProject(project) {
   $('ws-project-input').value = project?.project_id || '';
   $('ws-root-input').value = project?.workspace_root || '';
-  $('modal-connect').classList.remove('hidden');
+  openModal('modal-connect');
   $('ws-project-input').focus();
 }
 $('btn-connect').onclick = () => editProject(state.projects.find(p=>p.project_id===state.selected_project) || state);
@@ -1007,7 +1098,7 @@ $('btn-selftest').onclick = async () => {
 $('btn-stop-all').onclick = async () => {
   try {
     const res = await api('POST', '/api/stop-all', { reason: 'Emergency stop from dashboard' });
-    toast(res.cancelled.length ? `已下发终止：${res.cancelled.join(', ')}` : '当前没有进行中的任务');
+    toast(res.cancelled.length ? `已通知以下任务停工：${res.cancelled.join(', ')}` : '当前没有进行中的任务');
     await refreshQuietly();
   } catch (err) {
     toast(`终止失败：${err.message}`);
@@ -1025,7 +1116,7 @@ $('btn-export').onclick = async () => {
     a.download = 'codot-events.jsonl';
     a.click();
     URL.revokeObjectURL(url);
-    toast('已导出 codot-events.jsonl');
+    toast('已开始下载 codot-events.jsonl');
   } catch (err) {
     toast(`导出失败：${err.message}`);
   }
@@ -1058,7 +1149,7 @@ $('form-workspace').onsubmit = async (e) => {
       project_id: $('ws-project-input').value.trim(),
       workspace_root: $('ws-root-input').value.trim(),
     });
-    $('modal-connect').classList.add('hidden');
+    closeModal('modal-connect');
     toast('已保存项目');
     await selectProject(saved.project_id);
   } catch (err) {
@@ -1074,7 +1165,7 @@ document.querySelectorAll('#reviewer-seg .seg-btn').forEach((btn) => {
     try {
       const res = await api('POST', '/api/reviewers/config', { max_reviewers: val, source: 'ui' });
       const moved = res.rebalance?.moves?.length || 0;
-      toast(`审核员上限已设为 ${val} 人${moved ? `，已重平衡 ${moved} 个待审任务` : ''}`);
+      toast(`审核员上限已设为 ${val} 人${moved ? `，已重新分配 ${moved} 项首验任务` : ''}`);
       await refreshQuietly();
     } catch (err) {
       toast(`调整失败：${err.message}`);
@@ -1085,18 +1176,17 @@ document.querySelectorAll('#reviewer-seg .seg-btn').forEach((btn) => {
 $('btn-rebalance-reviewers').onclick = async () => {
   try {
     const res = await api('POST', '/api/reviewers/rebalance', { source: 'ui' });
-    toast(res.moves?.length ? `已重平衡 ${res.moves.length} 个待审任务` : '当前审核负载已均衡');
+    toast(res.moves?.length ? `已重新分配 ${res.moves.length} 项首验任务` : '暂无需要调整的首验任务');
     await refreshQuietly();
   } catch (err) {
-    toast(`重平衡失败：${err.message}`);
+    toast(`重新分配失败：${err.message}`);
   }
 };
 
 document.addEventListener('click', (e) => {
   const closeId = e.target.closest?.('[data-close]')?.getAttribute('data-close');
   if (closeId) {
-    $(closeId).classList.add('hidden');
-    if (closeId === 'modal-task-detail') activeTaskId = null;
+    closeModal(closeId);
     return;
   }
   const taskCard = e.target.closest?.('[data-task-id]');

@@ -29,6 +29,15 @@ export function createRefreshQueue(refresh, delay = 75) {
 }
 
 const views={home:'项目总览',graph:'依赖图',time:'协作时间线',performance:'效率分析',proof:'成果证据',classic:'任务与日志'};
+const shortViews={home:'总览',graph:'依赖',time:'时间线',performance:'效率',proof:'证据',classic:'任务'};
+const viewIcons={
+  home:'M3 3h7v7H3z M14 3h7v7h-7z M3 14h7v7H3z M14 14h7v7h-7z',
+  graph:'M3 9h6v6H3z M15 3h6v6h-6z M15 15h6v6h-6z M9 12h3V6h3 M12 12v6h3',
+  time:'M3 4v16 M7 6h8 M10 12h11 M7 18h5',
+  performance:'M3 20V11h4v9z M10 20V4h4v16z M17 20V8h4v12z',
+  proof:'M6 2h8l5 5v15H5V2z M14 2v6h5 M8 14l3 3 5-5',
+  classic:'M4 3h16q1 0 1 1v16q0 1-1 1H4q-1 0-1-1V4q0-1 1-1 M9 3v18 M15 3v18 M3 8h18',
+};
 const states={UNKNOWN:'未确认在线',READY:'在线待命',BUSY:'占用',REVIEWING:'等待认领',LOST:'连接超时',SLEEPING:'休眠',ONLINE:'在线',...workLabels};
 const ms=n=>n==null?'—':n>=3600000?(n/3600000).toFixed(1)+' h':n>=60000?(n/60000).toFixed(1)+' min':(n/1000).toFixed(1)+' s';
 const short=x=>String(x||'').slice(0,20);
@@ -116,11 +125,13 @@ export function setupFlow({$,api,esc:e,labels,selectProject,refresh,toast}) {
   let tab=sessionStorage.getItem('flowTab')||'home', state,info,filter='',audit,filename='';
   if(!Object.hasOwn(views,tab))tab='home';
   const link=(id,label=id,revision)=>`<button class="flow-link" data-task-id="${e(id)}"${revision?' data-revision="'+e(revision)+'"':''}>${e(label)}</button>`;
-  const pill=v=>`<span class="flow-tag">${e(labels[v]||states[v]||v)}</span>`;
+  const pill=v=>`<span class="flow-tag" data-state="${e(v)}">${e(labels[v]||states[v]||v)}</span>`;
   function activate(){
     $('app').classList.toggle('modern',tab!=='classic');
     box.hidden=tab==='classic';
-    nav.innerHTML=Object.entries(views).map(([k,name])=>`<button data-view="${k}" aria-pressed="${k===tab}">${name}</button>`).join('');
+    nav.innerHTML=Object.entries(views).map(([k,name])=>`<button data-view="${k}" aria-label="${name}" aria-pressed="${k===tab}">
+      <svg aria-hidden="true" viewBox="0 0 24 24"><path d="${viewIcons[k]}"/></svg>
+      <span>${name}</span><span class="short-label">${shortViews[k]}</span></button>`).join('');
   }
   let showGuide=null, expandedHelp=false, copyText='', auditRequest=0;
   const usageReading=usage=>{
@@ -144,16 +155,16 @@ export function setupFlow({$,api,esc:e,labels,selectProject,refresh,toast}) {
       <div class="flow-between"><strong>快速开始</strong><button class="btn btn-sm" id="guide-close">收起</button></div>
       <h1>${last?'项目已接入 · '+e(last.project_id):'在 Codex 里连接你的项目'}</h1>
       <div class="start-steps">
-      <div${marker(configured)}><b>01　${configured?'已检测到 Codex 配置':'配置 Codex'}</b>
-      <p>${configured?last?'配置已生效，切换项目时直接发送接入指令。':'安装时 Codex 已在运行？先重启一次，再打开项目对话。':'先安装 Codex。在这里完成配置后，打开或重启 Codex。'}</p>
+      <div${marker(configured)}><b>${configured?'已检测到 Codex 配置':'配置 Codex'}</b>
+      <p>${configured?last?'要切换项目，请在新项目的对话中发送接入指令。':'安装时 Codex 已在运行？先重启一次，再打开项目对话。':'装好 Codex 后，点「自动配置」，再打开或重启 Codex。'}</p>
       ${configured?'':'<button class="btn btn-primary" id="guide-install">自动配置</button>'}</div>
-      <div${marker(last)}><b>02　${last?'项目登记成功':'发送接入指令'}</b>
-      <p>${last?'上次接入时间 '+e(fmt(last.at))+'。此操作不会启动任务。':'复制后粘贴到 Codex 项目对话并发送。这里会显示项目名，无需手填路径。'}</p>
+      <div${marker(last)}><b>${last?'项目登记成功':'发送接入指令'}</b>
+      <p>${last?'上次接入时间 '+e(fmt(last.at))+'。此操作不会启动任务。':'把指令粘贴到 Codex 的项目对话中发送。连接成功后，这里会显示项目名。'}</p>
       <button class="btn${configured&&!last?' btn-primary':''}" id="guide-copy">复制接入指令</button></div>
-      <div${marker(connected)}><b>03　${connectLabel}</b>
-      <p>${!info.enabled?'协作已暂停，开启顶部开关后再派工。':ready?'在 Codex 项目对话里发送「用 CoDot 完成……」，写下你的任务。':connected?'已连接的执行席暂时没有空位，可在项目总览查看进度。':'把指令发给获准访问本机文件的 Dot。连接后，这里会显示待命席位数。'}</p>
+      <div${marker(connected)}><b>${connectLabel}</b>
+      <p>${!info.enabled?'协作已暂停，打开「CoDot 模式」后再派工。':ready?'在 Codex 项目对话中说明要用 CoDot 完成的任务。':connected?'已连接的执行席暂时没有空位，可在项目总览查看进度。':'把指令发给有本机文件权限的 Dot。连接后，可以看到哪些席位能接单。'}</p>
       ${connected?'':'<button class="btn'+(last?' btn-primary':'')+'" id="guide-dot">复制 Dot 指令</button>'}</div></div>
-      <details ${expandedHelp?'open':''}><summary>查看指令与连接排查</summary>
+      <details ${expandedHelp?'open':''}><summary>查看完整指令和连接帮助</summary>
       <p><b>Codex</b>　${e(promptForCodex)}</p><p><b>Dot</b>　${e(promptForDot())}</p>
       <p>找不到 codot_connect 时，请重启 Codex 并新开项目对话。仍未出现时，在「接入配置」检查 MCP 路径。看板不会自动创建代理，回环自检只验证本地中转。</p></details>
       <textarea id="guide-fallback" ${copyText?'':'hidden'} readonly aria-label="手动复制指令">${e(copyText)}</textarea></section>`;
@@ -166,87 +177,107 @@ export function setupFlow({$,api,esc:e,labels,selectProject,refresh,toast}) {
     $('app').scrollTop=0;
   };
   let reviews=[], reviewText='', expandedReviews=false, waitTimer, rankTimer, page=0, batch;
+  function taskRow(t,stage,owner,extra='',stateKey=t.status) {
+    const title=t.title||t.id;
+    const detail=[state.selected_project?'':t.project,title===t.id?'':t.id,'r'+t.r,owner].filter(Boolean);
+    return `<button class="work-row" data-task-id="${e(t.id)}" data-revision="${e(t.r)}">
+      <span class="work-label" data-stage="${e(stateKey)}">${e(stage)}</span>
+      <span class="work-description">
+        <strong>${e(title)}</strong>
+        <small>${detail.map(e).join('　')}</small>
+        ${t.reason?`<small class="work-reason">${e(t.reason)}</small>`:''}
+      </span>
+      ${extra}
+    </button>`;
+  }
+
   function reviewPanel(){
     if(!reviews.length)return '';
     batch=reviewPage(reviews,page);
     page=batch.page;
     const {items,remaining}=batch;
     if(reviewText && reviewText!==reviewPrompt(items,info.enabled))reviewText='';
-    const finals=reviews.filter(t=>t.action==='DECIDE').length;
-    const action=info.enabled&&items.some(t=>t.action==='DECIDE')?'复制 Codex 核验指令':'复制 Codex 进度查询指令';
-    const firstCount=reviews.length-finals;
+    const action=info.enabled&&items.some(t=>t.action==='DECIDE')?'复制 Codex 核验指令':'复制进度查询指令';
     const row=t=>{
       const last=t.action==='DECIDE';
-      const stage=last?'待终审':'待首验';
-      const owner=last?({PASS:'首验通过',REWORK:'首验建议返工',BLOCKED:'首验阻塞'}[t.verdict]||'指挥端核验')
-        :!t.owner||t.owner==='waiting'?'待分配':t.owner+' · '+(t.claimed?'已认领':t.ready_for_review?'待认领':'排队中');
+      const owner=last?({PASS:'首验通过',REWORK:'首验建议返工',BLOCKED:'首验遇阻'}[t.verdict]||'等待指挥端核验')
+        :!t.owner||t.owner==='waiting'?'等待分配首验':t.owner+' '+(t.claimed?'已认领':t.ready_for_review?'待认领':'排队中');
       const age=Number.isFinite(t.waiting_since)
-        ? `已等 <time data-wait="${t.waiting_since}" title="${fmt(t.waiting_since)}">${elapsed(t.waiting_since)}</time>`:'等待时长未知';
-      const dependency=t.unlocks.length?`<small title="${e(t.unlocks.join('、'))}">直接后继 ${t.unlocks.length} · 通过后满足全部依赖 ${t.decision_ready??'—'}</small>`:'';
-      return `<div class="review-row flow-item">
-        <span class="flow-tag ${last?'review-final':''}">${stage}</span>
-        <button class="flow-link" data-task-id="${e(t.id)}" data-revision="${e(t.r)}" title="${e(t.title)}">${e(t.id)} · r${e(t.r)}${t.title&&t.title!==t.id?'　'+e(t.title):''}</button>
-        <small class="review-owner">${state.selected_project?'':e(t.project)+' / '}${e(owner)}</small>
-        ${dependency}<small class="review-time">${last && t.priority_reason?e(t.priority_reason)+' · ':''}${age}</small>
-        ${t.reason ? `<small class="review-hint">${e(t.reason)}</small>` : ''}</div>`;
+        ? `<time data-wait="${t.waiting_since}" title="${fmt(t.waiting_since)}">${elapsed(t.waiting_since)}</time>`:'等待时长未知';
+      const waiting=t.decision_ready===t.unlocks.length ? t.unlocks.length+' 项只等此任务通过'
+        : t.unlocks.length+' 项依赖此任务'+(t.decision_ready?'，其中 '+t.decision_ready+' 项只差这一步':'');
+      const dependency=t.unlocks.length?`<small title="${e(t.unlocks.join('、'))}">${waiting}</small>`:'';
+      return taskRow(t,last?'待终审':'待首验',owner,`<span class="review-time" title="${e(t.priority_reason||'等待时长')}">${age}${dependency}</span>`,t.action);
     };
-    return `<article class="review-panel">
+    return `<section class="review-panel">
       <div class="flow-between">
-        <h2>待终审 ${finals}　待首验 ${firstCount} <small>点击任务查看证据</small></h2>
-        <button class="btn btn-sm" id="review-copy">${action}${reviews.length>reviewLimit?' · 本批 '+items.length+' 项':''}</button>
+        <h2>等待验收 <span>${reviews.length}</span></h2>
+        <button class="btn" id="review-copy">${action}${reviews.length>reviewLimit?'（'+items.length+' 项）':''}</button>
       </div>
       ${reviewText?`<textarea id="review-text" readonly aria-label="手动复制到 Codex">${e(reviewText)}</textarea>`:''}
       ${items.slice(0,3).map(row).join('')}
-      ${items.length>3?`<details id="review-more" ${expandedReviews?'open':''}><summary>本批其余 ${items.length-3} 项</summary>${items.slice(3).map(row).join('')}</details>`:''}
-      ${items.some(t=>t.unlocks.length) ? '<small>依赖满足后，席位和资源仍可能需要排队。</small>' : ''}
+      ${items.length>3?`<details id="review-more" ${expandedReviews?'open':''}><summary>展开其余 ${items.length-3} 项</summary>${items.slice(3).map(row).join('')}</details>`:''}
       ${reviews.length>reviewLimit?`<div class="review-pages">
         <button class="btn btn-sm" id="review-prev" ${!page?'disabled':''}>上一批</button>
         <span aria-live="polite">第 ${page+1} 批 · 剩余 ${remaining} 项</span>
         <button class="btn btn-sm" id="review-next" ${!remaining?'disabled':''}>下一批</button>
       </div>`:''}
-    </article>`;
+    </section>`;
+  }
+
+  function inspector(){
+    const projects=state.projects.filter(p=>!state.selected_project||p.project_id===state.selected_project);
+    const usage=usageReading(state.codex_usage);
+    const totals=seatCounts(info.seats);
+    return `<aside class="inspector" aria-label="项目与席位">
+      <h2>项目进度</h2>
+      <div class="project-list">${projects.map(p=>{
+        const total=p.active+p.done;
+        const percent=total?100*p.done/total:0;
+        return `<button data-project="${e(p.project_id)}" title="查看项目 ${e(p.project_id)}">
+          <span class="project-ring" aria-hidden="true" style="--progress:${percent}%"></span>
+          <strong>${e(p.project_id)}</strong><small>${total?p.done+' / '+total+' 完成':'暂无任务'}</small>
+        </button>`;
+      }).join('')}</div>
+      <h2>全局席位</h2>
+      <p class="flow-sub">${totals.online} 席在线，${totals.ready} 席可接单</p>
+      ${info.seats.map(a=>{
+        const status=a.work_state||a.state;
+        const connection=a.connected?'在线':a.state==='LOST'?'连接超时':'未确认在线';
+        const label=states[status]||status;
+        const meta=[!a.connected&&!label.includes(connection)?connection:'',a.model!=='native'?a.model:'',a.task].filter(Boolean);
+        return `<div class="seat-row">
+          <span class="seat-dot ${a.connected?'online':''}" title="${connection}" aria-label="${connection}"></span>
+          <span>${e(a.id)}${meta.length?`<small>${meta.map(e).join(' · ')}</small>`:''}</span>
+          <small>${e(label)}</small>
+        </div>`;
+      }).join('')}
+      <div id="flow-usage" title="${e(usage.sample)}"><span>${e(usage.label)}</span><b>${e(usage.value)}</b></div>
+    </aside>`;
   }
 
   function home(){
     reviews=reviewQueue(info.items);
     const remaining=info.items.filter(t=>!inReview(t));
-    const top=reviews.length&&inReview(info.items[0])?reviews[0]:info.items[0];
-    const projects=state.projects.filter(p=>!state.selected_project||p.project_id===state.selected_project);
-    const actions={DECIDE:'优先终审',ACK:'等待接单',REVIEW:'等待首验',UNBLOCK:'需要解阻',WAIT:'等待调度'};
-    const action=t=>t.action==='WORK'?taskStage(t.id,info.seats):actions[t.action];
-    const next=top?.reason||(top?.unlocks.length?'直接后继 · '+top.unlocks.join('、'):top?.owner||'查看任务详情');
-    const usage=usageReading(state.codex_usage);
-    const totals=seatCounts(info.seats);
-    const headline=new Map();
-    for(const item of info.items)if(!headline.has(item.project))headline.set(item.project,item);
-    const seen=new Set();
-    for(const item of reviews){
-      if(!seen.has(item.project)&&inReview(headline.get(item.project)))headline.set(item.project,item);
-      seen.add(item.project);
-    }
-    return `${onboarding()}<div class="flow-lead"><div><div class="flow-cap">${!state.codot_enabled?'协作已暂停':top?action(top):'暂无待办'}</div>
-      <h1>${top?link(top.id,top.title,top.r):projects.some(p=>p.total)?'所有任务已收尾':'等待第一个任务'}</h1><div>${top?e(top.project+' / '+top.id+' · '+next):'在 Codex 中派工后，这里会显示最需要处理的事项。'}</div></div>
-      <div class="flow-numbers">${[[info.open,'未完成'],[totals.ready+' / '+info.seats.length,'在线可接单'],[info.items.filter(t=>t.action==='UNBLOCK').length,'受阻']].map(([n,title])=>`<div><b>${e(n)}</b>${title}</div>`).join('')}
-      <div id="flow-usage" title="${e(usage.sample)}"><b>${e(usage.value)}</b><span>${e(usage.label)}</span></div></div></div>
-      ${reviewPanel()}
-      <div class="flow-projects">${projects.map(p=>{
-        const n=headline.get(p.project_id),total=p.active+p.done;
-        return `<button data-project="${e(p.project_id)}"><div class="flow-between"><strong>${e(p.project_id)}</strong><small>${p.done}/${total} 完成</small></div>
-        <progress value="${p.done}" max="${total||1}"></progress>
-        <div class="flow-sub">${n?e(action(n)+' · '+n.title):'无待办'}</div></button>`
-      }).join('')}</div>
-      <h2>全局席位 <small>在线 ${totals.online} · 可接单 ${totals.ready} · 等待接单 ${totals.waiting} · 已接单 ${totals.accepted}（有进度 ${totals.executing}） · 首验已认领 ${totals.claimed}</small></h2>
-      <div class="flow-seats">${info.seats.map(a=>{
-        const connection=a.connected?'在线':a.state==='LOST'?'连接超时':'未确认在线';
-        const status=a.work_state||a.state;
-        const prefix=(states[status]||'').includes(connection)?'':connection+' · ';
-        return `<article><strong>${e(a.id)}</strong>${pill(status)}<div class="flow-sub">${prefix}${e(a.model)}<br>${e(a.task||'无当前任务')}</div></article>`;
-      }).join('')}</div>
-      <div class="flow-cols"><article><h2>${reviews.length?'其他任务':'当前队列'} <small>按决策与后继任务排序</small></h2>
-      ${remaining.map(t=>`<div class="flow-item">${pill(t.status==='RUNNING'?action(t):t.status)} ${link(t.id,undefined,t.r)} <span>${e(t.reason||t.owner||t.project)}</span></div>`).join('')||empty(reviews.length?'当前仅有待验收任务':'当前无任务')}</article>
-      <article><h2>恢复与交接</h2>${info.checkpoints.map(c=>`<p><b>${e(c.project)}</b> · #${c.seq} · ${e(fmt(c.updated))}</p>
-      <div>${e(c.goal)}</div><p>${e(c.decisions)}</p><em>${e(c.next)}</em>`).join('')||empty('可在 Codex 中调用 codot_checkpoint 保存项目目标、决策和下一步。')}</article></div>`;
+    const actions={ACK:'待接单',UNBLOCK:'受阻',WAIT:'排队中'};
+    const guide=onboarding();
+    const queue=remaining.map(t=>taskRow(t,t.action==='WORK'?taskStage(t.id,info.seats):
+      actions[t.action]||labels[t.status]||t.status,t.owner)).join('');
+    return `<div class="overview">
+      <div class="work-list">
+        ${guide}${reviewPanel()}
+        ${remaining.length?`<section><h2>任务队列 <span>${remaining.length}</span></h2>${queue}</section>`:''}
+        ${!info.items.length&&!guide?`<section><h2>任务队列</h2>
+          <p class="flow-sub">${info.enabled?'暂无待处理任务。在 Codex 的项目对话中用 CoDot 派工。':'暂无待处理任务。'}</p></section>`:''}
+        ${info.checkpoints.length?`<section><h2>交接记录</h2>${info.checkpoints.map(c=>`<div class="handoff">
+          <strong>${e(c.project)}</strong> <small>#${c.seq}　${e(fmt(c.updated))}</small>
+          ${[c.goal,c.decisions,c.next].filter(Boolean).map(v=>`<p>${e(v)}</p>`).join('')}
+        </div>`).join('')}</section>`:''}
+      </div>
+      ${inspector()}
+    </div>`;
   }
+
 
   function graph(){
     const referenced=new Set(info.graph.flatMap(n=>n.status==='CANCELLED'?[]:n.deps));
@@ -283,7 +314,7 @@ export function setupFlow({$,api,esc:e,labels,selectProject,refresh,toast}) {
       const [x,y]=pos.get(n.id);
       for(const dep of n.deps)if(pos.has(dep)){
         const [a,b]=pos.get(dep);
-        lines+=`<path d="M${a+208} ${b+44} C${a+240} ${b+44},${x-30} ${y+44},${x} ${y+44}" stroke="${hot.has(dep)&&hot.has(n.id)?'#67dec9':'#50617a'}" fill="none" stroke-width="1.7"/>`;
+        lines+=`<path d="M${a+208} ${b+44} C${a+240} ${b+44},${x-30} ${y+44},${x} ${y+44}" stroke="${hot.has(dep)&&hot.has(n.id)?'var(--blue)':'var(--muted)'}" fill="none" stroke-width="1.7"/>`;
       }
       const cancelled=n.status==='CANCELLED';
       const stage=cancelled?'上游已取消 · '+e(n.project):e(labels[n.status]||n.status)+' · '+(n.duration?'估 '+ms(n.duration):'默认 3 min');
@@ -291,7 +322,7 @@ export function setupFlow({$,api,esc:e,labels,selectProject,refresh,toast}) {
         <small>${e(n.id)} · r${e(n.r)}</small><b>${e(n.title)}</b><small>${stage}</small></button>`;
     }
     return `<h2>预计关键路径</h2><p>${info.critical.map(x=>e(x)).join(' → ')||'没有未完成路径'}</p>
-    <p class="flow-sub">由左至右为输入到后继。按任务估时或同类执行中位数推算最长未完成链，缺样本用 3 分钟。不含审核和资源排队，跨项目依赖可在全部项目查看。</p>
+    <p class="flow-sub">从左到右查看依赖。耗时使用任务估时或同类任务的中位数，缺少样本时按 3 分钟计算，未计入审核和排队。选择「全部项目」可查看跨项目依赖。</p>
     ${nodes.filter(n=>n.status==='QUEUED'&&n.deps.some(id=>byId.get(id)?.status==='CANCELLED')).map(n=>
       `<p>${e(n.project)} / ${link(n.id,undefined,n.r)} · r${e(n.r)} 的上游已取消。请在 Codex 中重建上游、替换依赖或取消本单。</p>`).join('')}
     <div class="flow-scroll"><div class="flow-map" style="width:${w}px;height:${h}px"><svg width="${w}" height="${h}">${lines}</svg>${cards}</div></div>`;
@@ -312,8 +343,8 @@ export function setupFlow({$,api,esc:e,labels,selectProject,refresh,toast}) {
       }
       return `<div class="flow-row">${link(r.id,r.id+' · r'+r.r,r.r)}<span>${e(r.seat)} → ${e(r.reviewer||'—')}</span><div class="bands">${pieces}</div><small>${ms(last(r)-r.assigned)}</small></div>`;
     });
-    return `<div class="flow-between"><h2>协作时间线</h2><select id="timeline-seat"><option value="">全部执行席</option>${info.seats.map(x=>`<option ${filter===x.id?'selected':''}>${e(x.id)}</option>`).join('')}</select></div>
-      <p class="flow-sub">最近 150 个单席修订中展示至多 60 条。含离线间隔；悬停查看阶段耗时。</p>
+    return `<div class="flow-between"><h2>协作时间线</h2><select id="timeline-seat" aria-label="筛选执行席"><option value="">全部执行席</option>${info.seats.map(x=>`<option ${filter===x.id?'selected':''}>${e(x.id)}</option>`).join('')}</select></div>
+      <p class="flow-sub">从最近 150 条单席任务修订中显示最多 60 条，时长包含离线时间。</p>
       <div class="flow-key">${names.map((n,i)=>`<span><i class="band-${i}"></i>${n}</span>`).join('')}</div>
       ${rows.length?`<article><div class="flow-between"><small>${e(fmt(start))}</small><small>${e(fmt(end))}</small></div><div class="flow-scroll">${bars.join('')}</div></article>`:empty('没有对应执行记录')}`;
   }
@@ -331,7 +362,7 @@ export function setupFlow({$,api,esc:e,labels,selectProject,refresh,toast}) {
   }
   function proof(){
     return `<div class="flow-between"><h2>成果证据</h2><button class="btn" id="flow-audit">重新核对文件</button></div>
-      <p class="flow-sub">按修订追踪声明的输入与输出。点击路径可筛选直接引用和下游任务。核对会复算本地文件摘要，并沿依赖向上检查。内容一致不代表验收通过。</p>
+      <p class="flow-sub">点文件路径查看关联任务。重新核对会比对本地文件和上游输入。文件一致仍需验收。</p>
       ${filename?'<button class="btn" data-file="">清除筛选 · '+e(filename)+'</button>':''}
       ${(audit||info.evidence).map(row=>`<article><div class="flow-between"><strong>${link(row.id,undefined,row.rev)} · r${row.rev}</strong>
       ${pill(({verified:'内容一致',stale:'需要复核',pending:'等待产出'})[row.state]||'未核对')}</div>
@@ -346,7 +377,7 @@ export function setupFlow({$,api,esc:e,labels,selectProject,refresh,toast}) {
     if(help)expandedHelp=help.open;
     const scroller=box.querySelector('.flow-scroll');
     const offset=scroller?.scrollLeft;
-    const markup=(info.spool_errors?`<p class="error-text">待重新投递的消息 · ${info.spool_errors}</p>`:'')+
+    const markup=(info.spool_errors?`<p class="error-text">还有 ${info.spool_errors} 条消息待重试</p>`:'')+
       ({home,graph,time,performance:performanceView,proof})[tab]();
     // Server ranking can change without new events, even for collapsed rows.
     clearTimeout(rankTimer);
@@ -382,8 +413,11 @@ export function setupFlow({$,api,esc:e,labels,selectProject,refresh,toast}) {
     refresh();
   }
   nav.onclick=evt=>{
-    const id=evt.target.dataset.view;
-    if(id&&id!==tab)switchView(id);
+    const id=(evt.target.closest?.('[data-view]') ?? evt.target).dataset.view;
+    if(id&&id!==tab){
+      switchView(id);
+      nav.querySelector?.('[aria-pressed="true"]')?.focus({preventScroll:true});
+    }
   };
   box.onchange=evt=>{if(evt.target.id==='timeline-seat'){filter=evt.target.value;paint()}};
   box.onclick=async evt=>{
@@ -424,7 +458,7 @@ export function setupFlow({$,api,esc:e,labels,selectProject,refresh,toast}) {
         await navigator.clipboard.writeText(text);
         copyText='';
         if($('guide-fallback')&&!$('guide-fallback').hidden)paint();
-        toast(action==='guide-copy'?'已复制，请在 Codex 项目对话中发送':'已复制，请在 Dot 中发送');
+        toast(action==='guide-copy'?'指令已复制，请在 Codex 项目对话中发送':'已复制，请在 Dot 中发送');
       }catch{
         copyText=text;
         paint();
