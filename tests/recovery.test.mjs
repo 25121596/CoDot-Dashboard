@@ -91,6 +91,62 @@ test('failure of one inbox does not starve another and retry keeps the original 
   assert.equal(fs.existsSync(path.join(paths[1],name)),false);
 });
 
+test('a crash before the first file write preserves every committed assignment in a batch',t=>{
+  const {s,c,reinit}=fixture(t);
+  const batch=[task('A'),task('B',['worker-3'])];
+  s.previewBatch(batch);
+  assert.equal(s.runtime.brief().spool_errors,0);
+  s.deliverToSpool=()=>{throw Error('interrupted before file I/O')};
+  assert.throws(()=>s.createBatch(batch),/interrupted/);
+  const restarted=reinit();
+  const assigned=restarted.store.listMessages({type:'ASSIGN'});
+  assert.equal(assigned.length,2);
+  assert.equal(restarted.runtime.brief().spool_errors,2);
+  restarted.runtime.retryDeliveries();
+  assert.equal(restarted.runtime.brief().spool_errors,0);
+  for(const message of assigned){
+    const inbox=path.join(c.spoolDir,'inbox',message.to[0]);
+    const files=fs.readdirSync(inbox).filter(f=>f.endsWith('ASSIGN.json'));
+    assert.equal(files.length,1);
+    const file=path.join(inbox,files[0]);
+    assert.deepEqual(JSON.parse(fs.readFileSync(file,'utf8')),message);
+    fs.unlinkSync(file);
+    restarted.runtime.retryDeliveries();
+    assert.equal(fs.existsSync(file),false);
+  }
+});
+
+test('a committed cancellation reaches the inbox during pause after interrupted delivery',t=>{
+  const {s,c,reinit}=fixture(t);
+  s.deliverToSpool=()=>{};
+  s.createTask(task());
+  s.cancelTask('T');
+  s.setCodotEnabled(false);
+  const restarted=reinit();
+  const inbox=path.join(c.spoolDir,'inbox',seat);
+  restarted.runtime.retryDeliveries();
+  assert.ok(fs.readdirSync(inbox).some(f=>f.endsWith('CANCEL.json')));
+  restarted.setCodotEnabled(true);
+  restarted.runtime.retryDeliveries();
+  assert.ok(!fs.readdirSync(inbox).some(f=>f.endsWith('ASSIGN.json')));
+  assert.equal(restarted.runtime.brief().spool_errors,0);
+});
+
+test('failure to reserve a delivery rolls back standalone notifications and their dedup keys',t=>{
+  const {s}=fixture(t);
+  const {task:job}=s.createTask(task());
+  const notify=()=>s.notify(job,'WAKE',[seat],{seat},seat);
+  s.store.db.exec(`CREATE TEMP TRIGGER fail_delivery BEFORE INSERT ON deliveries
+    BEGIN SELECT RAISE(ABORT,'delivery failed'); END;`);
+  assert.throws(notify,/delivery failed/);
+  assert.equal(s.store.listMessages({type:'WAKE'}).length,0);
+  s.store.db.exec('DROP TRIGGER fail_delivery');
+  notify();
+  notify();
+  assert.equal(s.store.listMessages({type:'WAKE'}).length,1);
+  assert.equal(s.runtime.brief().spool_errors,0);
+});
+
 test('retry filters acknowledged teammates and late timeout notices',t=>{
   const {s,c}=fixture(t);
   const orig=c.spoolDir;

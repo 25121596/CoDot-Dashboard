@@ -119,6 +119,10 @@ export class CodotStore {
         timestamp TEXT NOT NULL
       );
 
+      CREATE TABLE IF NOT EXISTS deliveries (
+        seq INTEGER PRIMARY KEY, error TEXT
+      );
+
       -- A queued assignment does not have a message yet. Keep its identity
       -- even when a later revision replaces the one row in pool_jobs.
       CREATE TABLE IF NOT EXISTS assignment_requests (
@@ -758,6 +762,8 @@ export class CodotStore {
   }
 
   insertMessage(envelope, source = 'api') {
+    // Notifications also arrive outside a larger task or scheduling transaction.
+    if (!this._txDepth) return this.atomic(() => this.insertMessage(envelope, source));
     const messageId = envelope.message_id || `msg_${crypto.randomUUID()}`;
     const reserved = this.db.prepare('SELECT task_id,revision FROM assignment_requests WHERE message_id=?').get(messageId);
     if (reserved && (source !== 'pool' || envelope.type !== 'ASSIGN' ||
@@ -812,6 +818,11 @@ export class CodotStore {
 
     const inserted = this.db.prepare('SELECT * FROM messages WHERE seq = ?').get(res.lastInsertRowid);
     const message = hydrateMessage(inserted);
+    // Commit the intent before any inbox I/O. A crash after COMMIT but before
+    // the first write leaves all recipients pending for the normal retry loop.
+    if (recipients.some(id => id !== message.from)) {
+      this.db.prepare('INSERT INTO deliveries(seq) VALUES(?)').run(message.seq);
+    }
     const task = this.applyMessageToTask(message);
     return { duplicate: false, message, task };
   }
