@@ -20,6 +20,49 @@ function record(total_tokens, model = 'sample') {
   }) + '\n';
 }
 
+test('upgrade rebuilds inflated recent v3 totals while retaining archived logs',t=>{
+  const {file,open}=fixture(t);
+  const old=file+'.old.jsonl';
+  fs.writeFileSync(file,record(33));
+  fs.writeFileSync(old,record(51));
+  const scanner=open();
+  assert.equal(scanner.getSummary().all_time.total_tokens,84);
+  const cache=JSON.parse(fs.readFileSync(scanner.cachePath,'utf8'));
+  cache.version=3;
+  cache.files[file].totals.total_tokens=44;
+  fs.writeFileSync(scanner.cachePath,JSON.stringify(cache));
+  const past=new Date(Date.now()-40*86400000);
+  fs.utimesSync(old,past,past);
+  assert.equal(open().getSummary().all_time.total_tokens,84);
+  const fault=t.mock.method(fs,'readSync');
+  const reopened=open();
+  fault.mock.resetCalls();
+  assert.equal(reopened.getSummary().all_time.total_tokens,84);
+  assert.equal(fault.mock.callCount(),0);
+});
+
+for(const op of ['statSync','readdirSync'])test('historical usage survives a temporary '+op+' error but confirmed deletions are pruned',t=>{
+  const {file,open}=fixture(t);
+  const sub=file+'.dir',old=path.join(sub,'old.jsonl');
+  fs.mkdirSync(sub);
+  fs.writeFileSync(old,record(51));
+  const scanner=open();
+  assert.equal(scanner.getSummary().all_time.total_tokens,51);
+  const past=new Date(Date.now()-40*86400000);
+  fs.utimesSync(old,past,past);
+  fs.writeFileSync(file,record(2));
+  const original=fs[op];
+  const fault=t.mock.method(fs,op,(name,...args)=>{
+    if(name===old||name===sub)throw Object.assign(Error('temporary'),{code:'EIO'});
+    return original(name,...args);
+  });
+  assert.equal(scanner.getSummary({force:true}).all_time.total_tokens,53);
+  fault.mock.restore();
+  assert.equal(open().getSummary().all_time.total_tokens,53);
+  fs.unlinkSync(old);
+  assert.equal(open().getSummary().all_time.total_tokens,2);
+});
+
 for (const failure of ['read error', 'premature EOF']) {
   test(`incremental usage scan leaves the last good snapshot intact after a ${failure}`, t => {
     const { file, open } = fixture(t);

@@ -279,7 +279,7 @@ export function runMcpStdio(config) {
           result: {
             protocolVersion: PROTOCOL_VERSION,
             capabilities: { tools: {} },
-            serverInfo: { name: 'codot-dashboard', version: '0.3.2' },
+            serverInfo: { name: 'codot-dashboard', version: '0.4.0' },
           },
         });
       }

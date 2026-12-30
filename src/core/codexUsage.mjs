@@ -55,13 +55,15 @@ export class CodexUsageScanner {
     if (!fs.existsSync(this.cachePath)) return;
     try {
       const raw = JSON.parse(fs.readFileSync(this.cachePath, 'utf8'));
-      if (![1,2,3].includes(raw?.version) || raw.sessionsDir !== this.sessionsDir) return;
+      if (![1,2,3,4].includes(raw?.version) || raw.sessionsDir !== this.sessionsDir) return;
       for (const [fp, entry] of Object.entries(raw.files || {})) {
-        // Revalidate recent logs parsed before we rejected missing or invalid
-        // usage. Preserve older totals outside the rolling scan window.
-        if (raw.version < 3) {
-          entry.latestRateLimits = null;
+        // Pre-v4 scans could commit partial counters without advancing the cursor.
+        // A per-file marker survives failed migration reads and cache saves.
+        if (raw.version < 4) {
+          if (raw.version < 3) entry.latestRateLimits = null;
           entry.offset = 0;
+          entry.partialTail = false;
+          entry.rescan = true;
         }
         this.fileCache.set(fp, entry);
       }
@@ -78,7 +80,7 @@ export class CodexUsageScanner {
       }
       fs.writeFileSync(
         this.cachePath,
-        JSON.stringify({ version: 3, sessionsDir: this.sessionsDir, files }),
+        JSON.stringify({ version: 4, sessionsDir: this.sessionsDir, files }),
         'utf8'
       );
     } catch {
@@ -121,7 +123,7 @@ export class CodexUsageScanner {
     }
 
     const cutoffMs = now - 30 * DAY_MS; // Only scan recent 30 days for speed while keeping accurate 7d & today
-    const jsonlFiles = listJsonlFiles(this.sessionsDir);
+    const { files: jsonlFiles, complete } = listJsonlFiles(this.sessionsDir);
     let dirty = false;
 
     const seenPaths = new Set();
@@ -133,7 +135,7 @@ export class CodexUsageScanner {
 
       // A verified incomplete tail needs another read only when the file changes.
       // Check size independently because Windows can freeze mtime while appending.
-      if (cached && cached.size === fileInfo.size && cached.mtimeMs === fileInfo.mtimeMs &&
+      if (cached && !cached.rescan && cached.size === fileInfo.size && cached.mtimeMs === fileInfo.mtimeMs &&
           (cached.offset === fileInfo.size || cached.partialTail)) {
         continue;
       }
@@ -182,8 +184,8 @@ export class CodexUsageScanner {
       dirty = true;
     }
 
-    // Prune deleted files
-    for (const fp of [...this.fileCache.keys()]) {
+    // A partial directory walk cannot prove absence. Retry pruning next poll.
+    if (complete) for (const fp of this.fileCache.keys()) {
       if (!seenPaths.has(fp)) {
         this.fileCache.delete(fp);
         dirty = true;
@@ -300,6 +302,7 @@ function annotateRateLimitsExpiry(rl, nowSec, sampledAt) {
 
 function listJsonlFiles(rootDir) {
   const out = [];
+  let complete = true;
   const stack = [rootDir];
   while (stack.length > 0) {
     const dir = stack.pop();
@@ -307,6 +310,7 @@ function listJsonlFiles(rootDir) {
     try {
       entries = fs.readdirSync(dir, { withFileTypes: true });
     } catch {
+      complete = false;
       continue;
     }
     for (const e of entries) {
@@ -317,13 +321,13 @@ function listJsonlFiles(rootDir) {
         try {
           const st = fs.statSync(full);
           out.push({ path: full, size: st.size, mtimeMs: st.mtimeMs });
-        } catch {
-          // ignore racing files
+        } catch (error) {
+          if (error.code !== 'ENOENT') complete = false;
         }
       }
     }
   }
-  return out;
+  return { files: out, complete };
 }
 
 function scanFileIncremental(filePath, startOffset, fileSize, entry) {

@@ -85,8 +85,14 @@ test('failure of one inbox does not starve another and retry keeps the original 
   const name=fs.readdirSync(paths[1]).find(x=>x.endsWith('ASSIGN.json'));
   assert.ok(name);
   fs.unlinkSync(path.join(paths[1],name));
+  const events=[];
+  s.on('event',e=>events.push(e.kind));
+  s.runtime.retryDeliveries();
+  assert.deepEqual(events,[]);
   fs.unlinkSync(paths[0]);
   s.runtime.retryDeliveries();
+  s.runtime.retryDeliveries();
+  assert.deepEqual(events,['deliveries']);
   assert.deepEqual(JSON.parse(fs.readFileSync(path.join(paths[0],name),'utf8')).to,m.to);
   assert.equal(fs.existsSync(path.join(paths[1],name)),false);
 });

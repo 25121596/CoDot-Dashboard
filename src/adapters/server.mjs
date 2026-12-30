@@ -6,6 +6,7 @@ import { pipeline } from 'node:stream/promises';
 import { setImmediate as yieldTurn } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { CodotError } from '../core/service.mjs';
+import { revisionReport } from '../core/comparison.mjs';
 import { applyUpdate, checkForUpdates, setUpdateRepo } from '../core/updater.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -136,6 +137,8 @@ async function handleApi(req, res, url, pathname, config, service, sseClients) {
   }
   const runtimeRoutes=new Map([
     ['/api/preview_batch',b=>service.previewBatch(b.tasks)],
+    ['/api/compare_plans',b=>service.comparePlans(b)],
+    ['/api/revision_report',b=>revisionReport(service,b)],
     ['/api/pending_stops',b=>service.pendingStops(b.project_id)],
     ['/api/confirm_stopped',b=>service.confirmStopped(b)],
     ['/api/connect',b=>service.connectProject(b)],
