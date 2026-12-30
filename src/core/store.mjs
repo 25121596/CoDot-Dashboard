@@ -1192,11 +1192,23 @@ export class CodotStore {
     return { locks, conflicts };
   }
 
+  *exportJsonlChunks(projectId = null) {
+    // Messages are append-only. Fix the upper bound once and finish each
+    // SELECT before yielding so a slow download never holds a read transaction.
+    const through = this.getLatestSeq();
+    const page = this.db.prepare(`SELECT * FROM messages
+      WHERE ${projectId ? 'project_id=? AND' : ''} seq>? AND seq<=? ORDER BY seq LIMIT 32`);
+    let after = 0;
+    while (after < through) {
+      const rows = projectId ? page.all(projectId, after, through) : page.all(after, through);
+      if (!rows.length) return;
+      after = rows.at(-1).seq;
+      yield rows.map(row => JSON.stringify(hydrateMessage(row))).join('\n') + '\n';
+    }
+  }
+
   exportJsonl(projectId = null) {
-    const rows = projectId
-      ? this.db.prepare('SELECT * FROM messages WHERE project_id=? ORDER BY seq ASC').all(projectId)
-      : this.db.prepare('SELECT * FROM messages ORDER BY seq ASC').all();
-    return rows.map((r) => JSON.stringify(hydrateMessage(r))).join('\n') + (rows.length ? '\n' : '');
+    return [...this.exportJsonlChunks(projectId)].join('');
   }
 
   getSnapshot({tasks=this.listTasks(),messages=this.listMessages({limit:150})}={}) {
