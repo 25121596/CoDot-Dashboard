@@ -457,6 +457,26 @@ async function dashboard(t,s,view,project='sample'){
   return {$,request,click:listeners.click,keydown:listeners.keydown};
 }
 
+test('global stop reports pending confirmations even when inbox delivery fails',async t=>{
+  const {s,create,send,config,root}=env(t);
+  create('offline');
+  send('offline','ACK');
+  const {$,request}=await dashboard(t,s,'home');
+  config.spoolDir=path.join(root,'unwritable-spool');
+  fs.writeFileSync(config.spoolDir,'');
+  const stop=async()=>{
+    request.mock.mockImplementationOnce(async (url,{body})=>{
+      assert.equal(url,'/api/stop-all');
+      return Response.json(s.stopAll(JSON.parse(body).reason));
+    });
+    await $('btn-stop-all').onclick();
+    return $('toast').textContent;
+  };
+  assert.equal(await stop(),'已提交 1 项停工请求，全局还有 1 条待确认');
+  assert.ok(s.runtime.brief().spool_errors>0);
+  assert.equal(await stop(),'没有新增停工请求，全局还有 1 条待确认');
+});
+
 test('overview lists each task once and keeps revisions and projects selectable',async t=>{
   const {s,pending,create}=env(t);
   pending('ready',{title:'Review <release>'});

@@ -1098,7 +1098,10 @@ $('btn-selftest').onclick = async () => {
 $('btn-stop-all').onclick = async () => {
   try {
     const res = await api('POST', '/api/stop-all', { reason: 'Emergency stop from dashboard' });
-    toast(res.cancelled.length ? `已通知以下任务停工：${res.cancelled.join(', ')}` : '当前没有进行中的任务');
+    const pending = res.pending_stops.length;
+    const summary = res.cancelled.length ? '已提交 ' + res.cancelled.length + ' 项停工请求'
+      : pending ? '没有新增停工请求' : '当前没有进行中的任务';
+    toast(pending ? summary + '，全局还有 ' + pending + ' 条待确认' : summary);
     await refreshQuietly();
   } catch (err) {
     toast(`终止失败：${err.message}`);
